@@ -199,8 +199,13 @@ fn dump_manifests_and_init_emit_json_when_requested() {
 fn doctor_and_resume_status_emit_json_when_requested() {
     let root = unique_temp_dir("doctor-resume-json");
     fs::create_dir_all(&root).expect("temp dir should exist");
+    let (config_home, home) = isolated_cuican_and_claw_homes(&root);
 
-    let doctor = assert_json_command(&root, &["--output-format", "json", "doctor"]);
+    let doctor = assert_json_command_with_env(
+        &root,
+        &["--output-format", "json", "doctor"],
+        &claw_and_home_env(&config_home, &home),
+    );
     assert_eq!(doctor["kind"], "doctor");
     assert!(doctor["message"].is_string());
     let summary = doctor["summary"].as_object().expect("doctor summary");
@@ -209,7 +214,7 @@ fn doctor_and_resume_status_emit_json_when_requested() {
     assert!(summary["failures"].as_u64().is_some());
 
     let checks = doctor["checks"].as_array().expect("doctor checks");
-    assert_eq!(checks.len(), 6);
+    assert_eq!(checks.len(), 7);
     let check_names = checks
         .iter()
         .map(|check| {
@@ -227,7 +232,8 @@ fn doctor_and_resume_status_emit_json_when_requested() {
             "install source",
             "workspace",
             "sandbox",
-            "system"
+            "system",
+            "memory (dual-track)"
         ]
     );
 
@@ -260,7 +266,7 @@ fn doctor_and_resume_status_emit_json_when_requested() {
     assert!(sandbox["fallback_reason"].is_null() || sandbox["fallback_reason"].is_string());
 
     let session_path = write_session_fixture(&root, "resume-json", Some("hello"));
-    let resumed = assert_json_command(
+    let resumed = assert_json_command_with_env(
         &root,
         &[
             "--output-format",
@@ -269,6 +275,7 @@ fn doctor_and_resume_status_emit_json_when_requested() {
             session_path.to_str().expect("utf8 session path"),
             "/status",
         ],
+        &claw_and_home_env(&config_home, &home),
     );
     assert_eq!(resumed["kind"], "status");
     // model is null in resume mode (not known without --model flag)
@@ -281,10 +288,8 @@ fn doctor_and_resume_status_emit_json_when_requested() {
 #[test]
 fn resumed_inventory_commands_emit_structured_json_when_requested() {
     let root = unique_temp_dir("resume-inventory-json");
-    let config_home = root.join("config-home");
-    let home = root.join("home");
-    fs::create_dir_all(&config_home).expect("config home should exist");
-    fs::create_dir_all(&home).expect("home should exist");
+    fs::create_dir_all(&root).expect("temp dir should exist");
+    let (config_home, home) = isolated_cuican_and_claw_homes(&root);
 
     let session_path = write_session_fixture(&root, "resume-inventory-json", Some("inventory"));
 
@@ -297,13 +302,7 @@ fn resumed_inventory_commands_emit_structured_json_when_requested() {
             session_path.to_str().expect("utf8 session path"),
             "/mcp",
         ],
-        &[
-            (
-                "CLAW_CONFIG_HOME",
-                config_home.to_str().expect("utf8 config home"),
-            ),
-            ("HOME", home.to_str().expect("utf8 home")),
-        ],
+        &claw_and_home_env(&config_home, &home),
     );
     assert_eq!(mcp["kind"], "mcp");
     assert_eq!(mcp["action"], "list");
@@ -318,13 +317,7 @@ fn resumed_inventory_commands_emit_structured_json_when_requested() {
             session_path.to_str().expect("utf8 session path"),
             "/skills",
         ],
-        &[
-            (
-                "CLAW_CONFIG_HOME",
-                config_home.to_str().expect("utf8 config home"),
-            ),
-            ("HOME", home.to_str().expect("utf8 home")),
-        ],
+        &claw_and_home_env(&config_home, &home),
     );
     assert_eq!(skills["kind"], "skills");
     assert_eq!(skills["action"], "list");
@@ -336,10 +329,13 @@ fn resumed_inventory_commands_emit_structured_json_when_requested() {
 fn resumed_version_and_init_emit_structured_json_when_requested() {
     let root = unique_temp_dir("resume-version-init-json");
     fs::create_dir_all(&root).expect("temp dir should exist");
+    let (config_home, home) = isolated_cuican_and_claw_homes(&root);
 
     let session_path = write_session_fixture(&root, "resume-version-init-json", None);
 
-    let version = assert_json_command(
+    let resume_env = claw_and_home_env(&config_home, &home);
+
+    let version = assert_json_command_with_env(
         &root,
         &[
             "--output-format",
@@ -348,11 +344,12 @@ fn resumed_version_and_init_emit_structured_json_when_requested() {
             session_path.to_str().expect("utf8 session path"),
             "/version",
         ],
+        &resume_env,
     );
     assert_eq!(version["kind"], "version");
     assert_eq!(version["version"], env!("CARGO_PKG_VERSION"));
 
-    let init = assert_json_command(
+    let init = assert_json_command_with_env(
         &root,
         &[
             "--output-format",
@@ -361,9 +358,42 @@ fn resumed_version_and_init_emit_structured_json_when_requested() {
             session_path.to_str().expect("utf8 session path"),
             "/init",
         ],
+        &resume_env,
     );
     assert_eq!(init["kind"], "init");
     assert!(root.join("CLAUDE.md").exists());
+}
+
+/// `--resume` runs `load_config()`; provide a fake `HOME` with `config.toml` so CI does not
+/// invoke `cuican-setup`. Returns `(CLAW_CONFIG_HOME, HOME)`; API `config.toml` lives at
+/// `HOME/.config/cuicanai/config.toml`.
+fn isolated_cuican_and_claw_homes(root: &Path) -> (PathBuf, PathBuf) {
+    let config_home = root.join("claw-config");
+    let home = root.join("home");
+    fs::create_dir_all(&config_home).expect("config home should exist");
+    fs::create_dir_all(&home).expect("home should exist");
+    let cuican_dir = home.join(".config").join("cuicanai");
+    fs::create_dir_all(&cuican_dir).expect("cuican api config dir should exist");
+    fs::write(
+        cuican_dir.join("config.toml"),
+        r#"api_key = "test-json-contract-isolated"
+base_url = "http://127.0.0.1:9"
+model = "claude-sonnet-4-6"
+timeout_ms = 60000
+"#,
+    )
+    .expect("write cuican api config");
+    (config_home, home)
+}
+
+fn claw_and_home_env<'a>(config_home: &'a Path, home: &'a Path) -> [(&'a str, &'a str); 2] {
+    [
+        (
+            "CLAW_CONFIG_HOME",
+            config_home.to_str().expect("utf8 config home"),
+        ),
+        ("HOME", home.to_str().expect("utf8 home")),
+    ]
 }
 
 fn assert_json_command(current_dir: &Path, args: &[&str]) -> Value {
@@ -382,12 +412,12 @@ fn assert_json_command_with_env(current_dir: &Path, args: &[&str], envs: &[(&str
 }
 
 fn run_claw(current_dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claw"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cuican"));
     command.current_dir(current_dir).args(args);
     for (key, value) in envs {
         command.env(key, value);
     }
-    command.output().expect("claw should launch")
+    command.output().expect("cuican should launch")
 }
 
 fn write_upstream_fixture(root: &Path) -> PathBuf {

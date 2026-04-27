@@ -1,0 +1,77 @@
+{
+  "week": "week3",
+  "version": "1.0.0",
+  "tasks": [
+    {
+      "task_id": "W3-T01",
+      "title": "Expose structured observation surface for Intent OS runs",
+      "capability_mapping": [
+        "explainability",
+        "controllability"
+      ],
+      "risk_tier": "auto",
+      "acceptance_metrics": [
+        "Observation payload includes policy summary and trace counters",
+        "Observation payload includes rollback strategy reference"
+      ],
+      "rollback_plan": "Disable observation export and fallback to raw skeleton result payload only.",
+      "regression_cases": [
+        "Observation from auto-tier run",
+        "Observation from blocked never_auto run"
+      ]
+    },
+    {
+      "task_id": "W3-T02",
+      "title": "Render human-readable decision report for operator review",
+      "capability_mapping": [
+        "explainability"
+      ],
+      "risk_tier": "auto",
+      "acceptance_metrics": [
+        "Decision report contains policy result and rationale",
+        "Decision report includes fact/assumption/recommendation counters"
+      ],
+      "rollback_plan": "Retain structured output only and remove text report rendering if quality drops.",
+      "regression_cases": [
+        "Report includes rollback line",
+        "Report includes provider/model identity"
+      ]
+    },
+    {
+      "task_id": "W3-T03",
+      "title": "Add Week 3 gate precheck for trace/policy observability",
+      "capability_mapping": [
+        "evolution",
+        "controllability"
+      ],
+      "risk_tier": "human_required",
+      "acceptance_metrics": [
+        "Gate checker blocks missing week3 task metadata fields",
+        "Gate checker confirms observation/report APIs are present"
+      ],
+      "rollback_plan": "Switch gate script to advisory mode while remediating blocked artifacts.",
+      "regression_cases": [
+        "Missing week3.tasks.json blocks gate",
+        "Missing intent_os observation functions blocks gate"
+      ]
+    },
+    {
+      "task_id": "W3-T04",
+      "title": "Document Week 3 review evidence for Gate-C preparation",
+      "capability_mapping": [
+        "rollback",
+        "portability"
+      ],
+      "risk_tier": "human_required",
+      "acceptance_metrics": [
+        "Review pack includes known limitations and carry-forward risks",
+        "Review pack includes explicit go/no-go recommendation"
+      ],
+      "rollback_plan": "Fallback to Week 2 review pack if Week 3 evidence fails audit checks.",
+      "regression_cases": [
+        "Review document lists validation commands",
+        "Review document includes gate decision statement"
+      ]
+    }
+  ]
+}

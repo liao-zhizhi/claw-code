@@ -1,0 +1,60 @@
+{
+  "week": "week8",
+  "version": "1.0.0",
+  "tasks": [
+    {
+      "task_id": "W8-T01",
+      "title": "Implement release readiness checker across week1-week8 artifacts",
+      "capability_mapping": [
+        "controllability",
+        "evolution"
+      ],
+      "risk_tier": "human_required",
+      "acceptance_metrics": [
+        "Release checker validates presence of required gate scripts and report artifacts",
+        "Release checker emits explicit go/no-go result"
+      ],
+      "rollback_plan": "Fallback to week7 gate for emergency release only with explicit approval log.",
+      "regression_cases": [
+        "Missing week8 docs blocks release",
+        "Missing report artifacts blocks release"
+      ]
+    },
+    {
+      "task_id": "W8-T02",
+      "title": "Publish pilot readiness checklist and operator runbook",
+      "capability_mapping": [
+        "explainability",
+        "rollback"
+      ],
+      "risk_tier": "human_required",
+      "acceptance_metrics": [
+        "Pilot checklist covers data, risk, rollback and monitoring prerequisites",
+        "Runbook includes incident handling and rollback commands"
+      ],
+      "rollback_plan": "Use previous week runbooks while updating pilot checklist version.",
+      "regression_cases": [
+        "Checklist includes never_auto verification",
+        "Runbook includes rollback execution path"
+      ]
+    },
+    {
+      "task_id": "W8-T03",
+      "title": "Create release summary report for stakeholder review",
+      "capability_mapping": [
+        "explainability",
+        "portability"
+      ],
+      "risk_tier": "auto",
+      "acceptance_metrics": [
+        "Release summary includes gate statuses and key KPI snapshots",
+        "Release summary includes known limitations and next-cycle actions"
+      ],
+      "rollback_plan": "Regenerate summary from latest report artifacts if corruption detected.",
+      "regression_cases": [
+        "Summary references all gate phases",
+        "Summary includes go/no-go recommendation"
+      ]
+    }
+  ]
+}

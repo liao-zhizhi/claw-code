@@ -15,7 +15,7 @@ fn status_command_applies_model_and_permission_mode_flags() {
     fs::create_dir_all(&temp_dir).expect("temp dir should exist");
 
     // when
-    let output = Command::new(env!("CARGO_BIN_EXE_claw"))
+    let output = Command::new(env!("CARGO_BIN_EXE_cuican"))
         .current_dir(&temp_dir)
         .args([
             "--model",
@@ -25,7 +25,7 @@ fn status_command_applies_model_and_permission_mode_flags() {
             "status",
         ])
         .output()
-        .expect("claw should launch");
+        .expect("cuican should launch");
 
     // then
     assert_success(&output);
@@ -42,18 +42,31 @@ fn resume_flag_loads_a_saved_session_and_dispatches_status() {
     // given
     let temp_dir = unique_temp_dir("resume-status");
     fs::create_dir_all(&temp_dir).expect("temp dir should exist");
+    let fake_home = temp_dir.join("home");
+    let cuican_dir = fake_home.join(".config").join("cuicanai");
+    fs::create_dir_all(&cuican_dir).expect("cuican api config dir");
+    fs::write(
+        cuican_dir.join("config.toml"),
+        r#"api_key = "test-key-for-resume-cli-test"
+base_url = "http://127.0.0.1:9"
+model = "claude-sonnet-4-6"
+timeout_ms = 60000
+"#,
+    )
+    .expect("write cuican api config");
     let session_path = write_session(&temp_dir, "resume-status");
 
     // when
-    let output = Command::new(env!("CARGO_BIN_EXE_claw"))
+    let output = Command::new(env!("CARGO_BIN_EXE_cuican"))
         .current_dir(&temp_dir)
+        .env("HOME", fake_home.as_os_str())
         .args([
             "--resume",
             session_path.to_str().expect("utf8 path"),
             "/status",
         ])
         .output()
-        .expect("claw should launch");
+        .expect("cuican should launch");
 
     // then
     assert_success(&output);
@@ -73,16 +86,16 @@ fn slash_command_names_match_known_commands_and_suggest_nearby_unknown_ones() {
     fs::create_dir_all(&temp_dir).expect("temp dir should exist");
 
     // when
-    let help_output = Command::new(env!("CARGO_BIN_EXE_claw"))
+    let help_output = Command::new(env!("CARGO_BIN_EXE_cuican"))
         .current_dir(&temp_dir)
         .arg("/help")
         .output()
-        .expect("claw should launch");
-    let unknown_output = Command::new(env!("CARGO_BIN_EXE_claw"))
+        .expect("cuican should launch");
+    let unknown_output = Command::new(env!("CARGO_BIN_EXE_cuican"))
         .current_dir(&temp_dir)
         .arg("/zstats")
         .output()
-        .expect("claw should launch");
+        .expect("cuican should launch");
 
     // then
     assert_success(&help_output);
@@ -109,11 +122,11 @@ fn omc_namespaced_slash_commands_surface_a_targeted_compatibility_hint() {
     let temp_dir = unique_temp_dir("slash-dispatch-omc");
     fs::create_dir_all(&temp_dir).expect("temp dir should exist");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_claw"))
+    let output = Command::new(env!("CARGO_BIN_EXE_cuican"))
         .current_dir(&temp_dir)
         .arg("/oh-my-claudecode:hud")
         .output()
-        .expect("claw should launch");
+        .expect("cuican should launch");
 
     assert!(
         !output.status.success(),
@@ -133,9 +146,22 @@ fn omc_namespaced_slash_commands_surface_a_targeted_compatibility_hint() {
 fn config_command_loads_defaults_from_standard_config_locations() {
     // given
     let temp_dir = unique_temp_dir("config-defaults");
-    let config_home = temp_dir.join("home").join(".claw");
+    let fake_home = temp_dir.join("home");
+    let config_home = fake_home.join(".claw");
     fs::create_dir_all(temp_dir.join(".claw")).expect("project config dir should exist");
     fs::create_dir_all(&config_home).expect("home config dir should exist");
+
+    let cuican_dir = fake_home.join(".config").join("cuicanai");
+    fs::create_dir_all(&cuican_dir).expect("cuican api config dir should exist");
+    fs::write(
+        cuican_dir.join("config.toml"),
+        r#"api_key = "test-key-for-cli-integration"
+base_url = "https://api.anthropic.com"
+model = "claude-haiku-4-6"
+timeout_ms = 60000
+"#,
+    )
+    .expect("write cuican api config");
 
     fs::write(config_home.join("settings.json"), r#"{"model":"haiku"}"#)
         .expect("write user settings");
@@ -150,6 +176,7 @@ fn config_command_loads_defaults_from_standard_config_locations() {
 
     // when
     let output = command_in(&temp_dir)
+        .env("HOME", fake_home.as_os_str())
         .env("CLAW_CONFIG_HOME", &config_home)
         .args([
             "--resume",
@@ -158,7 +185,7 @@ fn config_command_loads_defaults_from_standard_config_locations() {
             "model",
         ])
         .output()
-        .expect("claw should launch");
+        .expect("cuican should launch");
 
     // then
     assert_success(&output);
@@ -200,7 +227,7 @@ fn doctor_command_runs_as_a_local_shell_entrypoint() {
         .env("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
         .arg("doctor")
         .output()
-        .expect("claw doctor should launch");
+        .expect("cuican doctor should launch");
 
     // then
     assert_success(&output);
@@ -240,13 +267,13 @@ fn local_subcommand_help_does_not_fall_through_to_runtime_or_provider_calls() {
 
     assert_success(&doctor_help);
     let doctor_stdout = String::from_utf8(doctor_help.stdout).expect("stdout should be utf8");
-    assert!(doctor_stdout.contains("Usage            claw doctor"));
+    assert!(doctor_stdout.contains("Usage            cuican doctor"));
     assert!(doctor_stdout.contains("local-only health report"));
     assert!(!doctor_stdout.contains("Thinking"));
 
     assert_success(&status_help);
     let status_stdout = String::from_utf8(status_help.stdout).expect("stdout should be utf8");
-    assert!(status_stdout.contains("Usage            claw status"));
+    assert!(status_stdout.contains("Usage            cuican status"));
     assert!(status_stdout.contains("local workspace snapshot"));
     assert!(!status_stdout.contains("Thinking"));
 
@@ -259,7 +286,7 @@ fn local_subcommand_help_does_not_fall_through_to_runtime_or_provider_calls() {
 }
 
 fn command_in(cwd: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claw"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cuican"));
     command.current_dir(cwd);
     command
 }

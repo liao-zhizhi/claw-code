@@ -28,8 +28,11 @@ fn resumed_binary_accepts_slash_commands_with_arguments() {
         .save_to_path(&session_path)
         .expect("session should persist");
 
+    let (isolate_claw, isolate_home) = isolated_cuican_homes_with_claw_config(&temp_dir);
+    let resume_env = resume_session_env(&isolate_claw, &isolate_home);
+
     // when
-    let output = run_claw(
+    let output = run_claw_with_env(
         &temp_dir,
         &[
             "--resume",
@@ -39,6 +42,7 @@ fn resumed_binary_accepts_slash_commands_with_arguments() {
             "/clear",
             "--confirm",
         ],
+        &resume_env,
     );
 
     // then
@@ -56,7 +60,7 @@ fn resumed_binary_accepts_slash_commands_with_arguments() {
     assert!(stdout.contains("Session cleared"));
     assert!(stdout.contains("Mode             resumed session reset"));
     assert!(stdout.contains("Previous session"));
-    assert!(stdout.contains("Resume previous  claw --resume"));
+    assert!(stdout.contains("Resume previous  cuican --resume"));
     assert!(stdout.contains("Backup           "));
     assert!(stdout.contains("Session file     "));
 
@@ -135,6 +139,22 @@ fn resumed_config_command_loads_settings_files_end_to_end() {
     )
     .expect("local config should write");
 
+    let fake_home = config_home
+        .parent()
+        .expect("config home should have parent")
+        .to_path_buf();
+    let cuican_dir = fake_home.join(".config").join("cuicanai");
+    fs::create_dir_all(&cuican_dir).expect("cuican api config dir");
+    fs::write(
+        cuican_dir.join("config.toml"),
+        r#"api_key = "test-resume-config-end-to-end"
+base_url = "http://127.0.0.1:9"
+model = "claude-sonnet-4-6"
+timeout_ms = 60000
+"#,
+    )
+    .expect("write cuican api config");
+
     // when
     let output = run_claw_with_env(
         &project_dir,
@@ -144,7 +164,10 @@ fn resumed_config_command_loads_settings_files_end_to_end() {
             "/config",
             "model",
         ],
-        &[("CLAW_CONFIG_HOME", config_home.to_str().expect("utf8 path"))],
+        &[
+            ("CLAW_CONFIG_HOME", config_home.to_str().expect("utf8 path")),
+            ("HOME", fake_home.to_str().expect("utf8 home")),
+        ],
     );
 
     // then
@@ -203,8 +226,15 @@ fn resume_latest_restores_the_most_recent_managed_session() {
         .save_to_path(&newer_path)
         .expect("newer session should persist");
 
+    let (isolate_claw, isolate_home) = isolated_cuican_homes_with_claw_config(&temp_dir);
+    let resume_env = resume_session_env(&isolate_claw, &isolate_home);
+
     // when
-    let output = run_claw(&project_dir, &["--resume", "latest", "/status"]);
+    let output = run_claw_with_env(
+        &project_dir,
+        &["--resume", "latest", "/status"],
+        &resume_env,
+    );
 
     // then
     assert!(
@@ -235,8 +265,11 @@ fn resumed_status_command_emits_structured_json_when_requested() {
         .save_to_path(&session_path)
         .expect("session should persist");
 
+    let (isolate_claw, isolate_home) = isolated_cuican_homes_with_claw_config(&temp_dir);
+    let resume_env = resume_session_env(&isolate_claw, &isolate_home);
+
     // when
-    let output = run_claw(
+    let output = run_claw_with_env(
         &temp_dir,
         &[
             "--output-format",
@@ -245,6 +278,7 @@ fn resumed_status_command_emits_structured_json_when_requested() {
             session_path.to_str().expect("utf8 path"),
             "/status",
         ],
+        &resume_env,
     );
 
     // then
@@ -288,8 +322,11 @@ fn resumed_status_surfaces_persisted_model() {
         .expect("write ok");
     session.save_to_path(&session_path).expect("persist ok");
 
+    let (isolate_claw, isolate_home) = isolated_cuican_homes_with_claw_config(&temp_dir);
+    let resume_env = resume_session_env(&isolate_claw, &isolate_home);
+
     // when
-    let output = run_claw(
+    let output = run_claw_with_env(
         &temp_dir,
         &[
             "--output-format",
@@ -298,6 +335,7 @@ fn resumed_status_surfaces_persisted_model() {
             session_path.to_str().expect("utf8 path"),
             "/status",
         ],
+        &resume_env,
     );
 
     // then
@@ -326,8 +364,11 @@ fn resumed_sandbox_command_emits_structured_json_when_requested() {
         .save_to_path(&session_path)
         .expect("session should persist");
 
+    let (isolate_claw, isolate_home) = isolated_cuican_homes_with_claw_config(&temp_dir);
+    let resume_env = resume_session_env(&isolate_claw, &isolate_home);
+
     // when
-    let output = run_claw(
+    let output = run_claw_with_env(
         &temp_dir,
         &[
             "--output-format",
@@ -336,6 +377,7 @@ fn resumed_sandbox_command_emits_structured_json_when_requested() {
             session_path.to_str().expect("utf8 path"),
             "/sandbox",
         ],
+        &resume_env,
     );
 
     // then
@@ -367,7 +409,10 @@ fn resumed_version_command_emits_structured_json() {
         .save_to_path(&session_path)
         .expect("session should persist");
 
-    let output = run_claw(
+    let (isolate_claw, isolate_home) = isolated_cuican_homes_with_claw_config(&temp_dir);
+    let resume_env = resume_session_env(&isolate_claw, &isolate_home);
+
+    let output = run_claw_with_env(
         &temp_dir,
         &[
             "--output-format",
@@ -376,6 +421,7 @@ fn resumed_version_command_emits_structured_json() {
             session_path.to_str().expect("utf8 path"),
             "/version",
         ],
+        &resume_env,
     );
 
     assert!(
@@ -402,7 +448,10 @@ fn resumed_export_command_emits_structured_json() {
         .expect("write ok");
     session.save_to_path(&session_path).expect("persist ok");
 
-    let output = run_claw(
+    let (isolate_claw, isolate_home) = isolated_cuican_homes_with_claw_config(&temp_dir);
+    let resume_env = resume_session_env(&isolate_claw, &isolate_home);
+
+    let output = run_claw_with_env(
         &temp_dir,
         &[
             "--output-format",
@@ -411,6 +460,7 @@ fn resumed_export_command_emits_structured_json() {
             session_path.to_str().expect("utf8 path"),
             "/export",
         ],
+        &resume_env,
     );
 
     assert!(
@@ -434,7 +484,10 @@ fn resumed_help_command_emits_structured_json() {
         .save_to_path(&session_path)
         .expect("persist ok");
 
-    let output = run_claw(
+    let (isolate_claw, isolate_home) = isolated_cuican_homes_with_claw_config(&temp_dir);
+    let resume_env = resume_session_env(&isolate_claw, &isolate_home);
+
+    let output = run_claw_with_env(
         &temp_dir,
         &[
             "--output-format",
@@ -443,6 +496,7 @@ fn resumed_help_command_emits_structured_json() {
             session_path.to_str().expect("utf8 path"),
             "/help",
         ],
+        &resume_env,
     );
 
     assert!(
@@ -469,7 +523,10 @@ fn resumed_no_command_emits_restored_json() {
         .expect("write ok");
     session.save_to_path(&session_path).expect("persist ok");
 
-    let output = run_claw(
+    let (isolate_claw, isolate_home) = isolated_cuican_homes_with_claw_config(&temp_dir);
+    let resume_env = resume_session_env(&isolate_claw, &isolate_home);
+
+    let output = run_claw_with_env(
         &temp_dir,
         &[
             "--output-format",
@@ -477,6 +534,7 @@ fn resumed_no_command_emits_restored_json() {
             "--resume",
             session_path.to_str().expect("utf8 path"),
         ],
+        &resume_env,
     );
 
     assert!(
@@ -501,7 +559,10 @@ fn resumed_stub_command_emits_not_implemented_json() {
         .save_to_path(&session_path)
         .expect("persist ok");
 
-    let output = run_claw(
+    let (isolate_claw, isolate_home) = isolated_cuican_homes_with_claw_config(&temp_dir);
+    let resume_env = resume_session_env(&isolate_claw, &isolate_home);
+
+    let output = run_claw_with_env(
         &temp_dir,
         &[
             "--output-format",
@@ -510,6 +571,7 @@ fn resumed_stub_command_emits_not_implemented_json() {
             session_path.to_str().expect("utf8 path"),
             "/allowed-tools",
         ],
+        &resume_env,
     );
 
     // Stub commands exit with code 2
@@ -531,17 +593,45 @@ fn run_claw(current_dir: &Path, args: &[&str]) -> Output {
     run_claw_with_env(current_dir, args, &[])
 }
 
+/// Under `root`: fake `CLAW_CONFIG_HOME` directory and `HOME` with `~/.config/cuicanai/config.toml`
+/// so `--resume` does not spawn `cuican-setup` when the real user has no API config.
+fn isolated_cuican_homes_with_claw_config(root: &Path) -> (PathBuf, PathBuf) {
+    let claw_config_home = root.join("resume-test-claw-config");
+    let fake_home = root.join("resume-test-home");
+    fs::create_dir_all(&claw_config_home).expect("claw config home");
+    fs::create_dir_all(&fake_home).expect("fake home");
+    let cuican_dir = fake_home.join(".config").join("cuicanai");
+    fs::create_dir_all(&cuican_dir).expect("cuican dir");
+    fs::write(
+        cuican_dir.join("config.toml"),
+        r#"api_key = "test-resume-slash-commands"
+base_url = "http://127.0.0.1:9"
+model = "claude-sonnet-4-6"
+timeout_ms = 60000
+"#,
+    )
+    .expect("cuican config");
+    (claw_config_home, fake_home)
+}
+
+fn resume_session_env<'a>(claw: &'a Path, home: &'a Path) -> [(&'a str, &'a str); 2] {
+    [
+        ("CLAW_CONFIG_HOME", claw.to_str().expect("utf8 claw config")),
+        ("HOME", home.to_str().expect("utf8 home")),
+    ]
+}
+
 fn workspace_session(root: &Path) -> Session {
     Session::new().with_workspace_root(root.to_path_buf())
 }
 
 fn run_claw_with_env(current_dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claw"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cuican"));
     command.current_dir(current_dir).args(args);
     for (key, value) in envs {
         command.env(key, value);
     }
-    command.output().expect("claw should launch")
+    command.output().expect("cuican should launch")
 }
 
 fn unique_temp_dir(label: &str) -> PathBuf {

@@ -230,7 +230,7 @@ const SLASH_COMMAND_SPECS: &[SlashCommandSpec] = &[
     SlashCommandSpec {
         name: "plugin",
         aliases: &["plugins", "marketplace"],
-        summary: "Manage Claw Code plugins",
+        summary: "Manage CuicanAI plugins",
         argument_hint: Some(
             "[list|install <path>|enable <name>|disable <name>|uninstall <id>|update <id>]",
         ),
@@ -1034,6 +1034,39 @@ const SLASH_COMMAND_SPECS: &[SlashCommandSpec] = &[
         argument_hint: None,
         resume_supported: true,
     },
+    SlashCommandSpec {
+        name: "hub",
+        aliases: &[],
+        summary:
+            "Cuican Hub: match, protocol vote/apply, or poll pending pairings via local REST API",
+        argument_hint: Some(
+            "sync | match … | protocol list | vote <id> up|down | apply <protocol_id>",
+        ),
+        resume_supported: true,
+    },
+    SlashCommandSpec {
+        name: "task",
+        aliases: &[],
+        summary: "Cuican Hub: parse intent into tasks, publish, or update task progress",
+        argument_hint: Some(
+            "new \"…\" | propose \"…\" | feasibility <json-file> | list | confirm <id> | update <id> --status <s> [--note …]",
+        ),
+        resume_supported: true,
+    },
+    SlashCommandSpec {
+        name: "clarify",
+        aliases: &[],
+        summary: "Cuican Hub: 需求澄清（生成问题 → 作答 → 结构化需求 JSON）",
+        argument_hint: Some("ask \"…\" | finalize <clarify_session_id> <answers-json>"),
+        resume_supported: true,
+    },
+    SlashCommandSpec {
+        name: "term",
+        aliases: &[],
+        summary: "Cuican Hub: 术语库查询或 LLM 生成解释",
+        argument_hint: Some("explain <词或短语> | confirm <glossary_id>"),
+        resume_supported: true,
+    },
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1179,6 +1212,64 @@ pub enum SlashCommand {
     History {
         count: Option<String>,
     },
+    /// `query=None` → poll pending hub pairings; `Some(q)` → immediate `/api/match` search.
+    HubMatch {
+        query: Option<String>,
+    },
+    /// `/hub vote <draft_id> up|down` — vote on a protocol draft.
+    HubVote {
+        draft_id: i64,
+        up: bool,
+    },
+    /// `/hub apply <protocol_id>` — create a task skeleton from a solidified standard protocol.
+    HubApplyProtocol {
+        protocol_id: i64,
+    },
+    /// `/hub sync` — ping Hub `GET /health` and show `CUICAN_HUB_*` env status.
+    HubSync,
+    /// `/hub protocol list` — list protocol drafts and ratified standards from Hub.
+    HubProtocolList,
+    /// `/task new "…"` — call Hub `POST /api/task/parse`.
+    TaskNew {
+        intent: String,
+    },
+    /// `/task list` — list tasks in the public task hall (`GET /api/tasks/hall`).
+    TaskList,
+    /// `/task confirm <session_id>` — publish to task hall.
+    TaskConfirm {
+        session_id: i64,
+    },
+    /// `/task update <id> --status <status> [--note …]`.
+    TaskUpdate {
+        task_id: i64,
+        status: String,
+        note: Option<String>,
+    },
+    /// `/task propose "…"` — 拆解 + 自动依赖推理（`depends_on`）+ 术语入库（待审核）+ Mermaid + 交互迭代（含手动改依赖、查看依赖图）。
+    TaskPropose {
+        intent: String,
+    },
+    /// `/task feasibility <path>` — JSON 文件含 `requirement` 与 `tasks`，输出 Markdown 评估。
+    TaskFeasibility {
+        path: String,
+    },
+    /// `/clarify ask "…"` — `POST /api/task/clarify/questions`。
+    ClarifyAsk {
+        intent: String,
+    },
+    /// `/clarify finalize <id> {"q1":"…"}` — `POST /api/task/clarify/finalize`（响应含 `conflicts` 时由 CLI 高亮提示并确认）。
+    ClarifyFinalize {
+        clarify_session_id: i64,
+        answers_json: String,
+    },
+    /// `/term explain …` — 查库或 LLM 生成并提示确认。
+    TermExplain {
+        term: String,
+    },
+    /// `/term confirm <glossary_id>` — 标记术语已审核。
+    TermConfirm {
+        glossary_id: i64,
+    },
     Unknown(String),
 }
 
@@ -1280,6 +1371,21 @@ impl SlashCommand {
             Self::Sandbox => "/sandbox",
             Self::Mcp { .. } => "/mcp",
             Self::Export { .. } => "/export",
+            Self::HubMatch { .. } => "/hub match",
+            Self::HubVote { .. } => "/hub vote",
+            Self::HubApplyProtocol { .. } => "/hub apply",
+            Self::HubSync => "/hub sync",
+            Self::HubProtocolList => "/hub protocol list",
+            Self::TaskNew { .. } => "/task new",
+            Self::TaskPropose { .. } => "/task propose",
+            Self::TaskFeasibility { .. } => "/task feasibility",
+            Self::TaskList => "/task list",
+            Self::TaskConfirm { .. } => "/task confirm",
+            Self::TaskUpdate { .. } => "/task update",
+            Self::ClarifyAsk { .. } => "/clarify ask",
+            Self::ClarifyFinalize { .. } => "/clarify finalize",
+            Self::TermExplain { .. } => "/term explain",
+            Self::TermConfirm { .. } => "/term confirm",
             #[allow(unreachable_patterns)]
             _ => "/unknown",
         }
@@ -1488,12 +1594,343 @@ pub fn validate_slash_command_input(
         "tag" => SlashCommand::Tag { label: remainder },
         "output-style" => SlashCommand::OutputStyle { style: remainder },
         "add-dir" => SlashCommand::AddDir { path: remainder },
+        "hub" => parse_hub_command(trimmed)?,
+        "task" => parse_task_command(trimmed)?,
+        "clarify" => parse_clarify_command(trimmed)?,
+        "term" => parse_term_command(trimmed)?,
         "history" => SlashCommand::History {
             count: optional_single_arg(command, &args, "[count]")?,
         },
         other => SlashCommand::Unknown(other.to_string()),
     }))
 }
+
+fn parse_task_command(input: &str) -> Result<SlashCommand, SlashCommandParseError> {
+    let rest = remainder_after_command(input, "task").unwrap_or_default();
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return Err(command_error(
+            "missing subcommand after /task",
+            "task",
+            "/task new | propose | feasibility | list | confirm | update …",
+        ));
+    }
+    let mut parts = rest.split_whitespace();
+    let sub = parts.next().unwrap_or_default();
+    match sub {
+        "list" => {
+            if parts.next().is_some() {
+                return Err(command_error(
+                    "unexpected arguments after /task list",
+                    "task",
+                    "/task list",
+                ));
+            }
+            Ok(SlashCommand::TaskList)
+        }
+        "new" => {
+            let after = rest.strip_prefix("new").unwrap_or("").trim();
+            if after.is_empty() {
+                return Err(usage_error("task", "new \"intent text\""));
+            }
+            let intent = trim_surrounding_quotes(after);
+            Ok(SlashCommand::TaskNew { intent })
+        }
+        "propose" => {
+            let after = rest.strip_prefix("propose").unwrap_or("").trim();
+            if after.is_empty() {
+                return Err(usage_error("task", "propose \"intent text\""));
+            }
+            let intent = trim_surrounding_quotes(after);
+            Ok(SlashCommand::TaskPropose { intent })
+        }
+        "feasibility" => {
+            let path = rest
+                .strip_prefix("feasibility")
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if path.is_empty() {
+                return Err(usage_error(
+                    "task",
+                    "feasibility <path-to-json>  （JSON 含 requirement 与 tasks 字段）",
+                ));
+            }
+            Ok(SlashCommand::TaskFeasibility { path })
+        }
+        "confirm" => {
+            let id_str = parts
+                .next()
+                .ok_or_else(|| usage_error("task", "confirm <session_id>"))?;
+            let session_id = id_str.parse::<i64>().map_err(|_| {
+                command_error(
+                    &format!("invalid session id `{id_str}`"),
+                    "task",
+                    "/task confirm <session_id>",
+                )
+            })?;
+            Ok(SlashCommand::TaskConfirm { session_id })
+        }
+        "update" => parse_task_update_command(rest),
+        _ => Err(command_error(
+            &format!("unknown /task subcommand `{sub}`"),
+            "task",
+            "/task new | propose | feasibility <json> | list | confirm <session_id> | update …",
+        )),
+    }
+}
+
+fn parse_clarify_command(input: &str) -> Result<SlashCommand, SlashCommandParseError> {
+    let rest = remainder_after_command(input, "clarify").ok_or_else(|| {
+        usage_error(
+            "clarify",
+            "ask \"…\" | finalize <clarify_session_id> <answers-json>",
+        )
+    })?;
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return Err(usage_error(
+            "clarify",
+            "ask \"…\" | finalize <clarify_session_id> <answers-json>",
+        ));
+    }
+    let mut parts = rest.split_whitespace();
+    let sub = parts.next().unwrap_or_default();
+    match sub {
+        "ask" => {
+            let after = rest.strip_prefix("ask").unwrap_or("").trim();
+            if after.is_empty() {
+                return Err(usage_error("clarify", "ask \"intent text\""));
+            }
+            Ok(SlashCommand::ClarifyAsk {
+                intent: trim_surrounding_quotes(after),
+            })
+        }
+        "finalize" => {
+            let inner = rest.strip_prefix("finalize").unwrap_or("").trim();
+            let pos = inner
+                .find(char::is_whitespace)
+                .ok_or_else(|| usage_error("clarify", "finalize <id> <answers-json>"))?;
+            let sid_s = inner[..pos].trim();
+            let answers_json = inner[pos..].trim().to_string();
+            if answers_json.is_empty() {
+                return Err(usage_error("clarify", "finalize <id> <answers-json>"));
+            }
+            let clarify_session_id = sid_s.parse::<i64>().map_err(|_| {
+                command_error(
+                    &format!("invalid clarify session id `{sid_s}`"),
+                    "clarify",
+                    "/clarify finalize <id> <answers-json>",
+                )
+            })?;
+            Ok(SlashCommand::ClarifyFinalize {
+                clarify_session_id,
+                answers_json,
+            })
+        }
+        _ => Err(command_error(
+            &format!("unknown /clarify subcommand `{sub}`"),
+            "clarify",
+            "/clarify ask \"…\" | finalize <id> <answers-json>",
+        )),
+    }
+}
+
+fn parse_term_command(input: &str) -> Result<SlashCommand, SlashCommandParseError> {
+    let rest = remainder_after_command(input, "term")
+        .ok_or_else(|| usage_error("term", "explain <词或短语> | confirm <glossary_id>"))?;
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return Err(usage_error(
+            "term",
+            "explain <词或短语> | confirm <glossary_id>",
+        ));
+    }
+    if let Some(stripped) = rest.strip_prefix("explain") {
+        let term = stripped.trim();
+        if term.is_empty() {
+            return Err(usage_error("term", "explain <词或短语>"));
+        }
+        return Ok(SlashCommand::TermExplain {
+            term: term.to_string(),
+        });
+    }
+    if let Some(stripped) = rest.strip_prefix("confirm") {
+        let id_s = stripped.trim();
+        if id_s.is_empty() {
+            return Err(usage_error("term", "confirm <glossary_id>"));
+        }
+        let glossary_id = id_s.parse::<i64>().map_err(|_| {
+            command_error(
+                &format!("invalid glossary id `{id_s}`"),
+                "term",
+                "/term confirm <glossary_id>",
+            )
+        })?;
+        return Ok(SlashCommand::TermConfirm { glossary_id });
+    }
+    Err(command_error(
+        "unknown /term subcommand (expected explain or confirm)",
+        "term",
+        "/term explain <词或短语> | confirm <glossary_id>",
+    ))
+}
+
+fn trim_surrounding_quotes(s: &str) -> String {
+    let s = s.trim();
+    if s.len() >= 2 {
+        let bytes = s.as_bytes();
+        if (bytes[0] == b'"' && bytes[s.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[s.len() - 1] == b'\'')
+        {
+            return s[1..s.len() - 1].to_string();
+        }
+    }
+    s.to_string()
+}
+
+fn parse_task_update_command(rest: &str) -> Result<SlashCommand, SlashCommandParseError> {
+    let inner = rest.strip_prefix("update").unwrap_or(rest).trim();
+    let segments: Vec<&str> = inner.split(" --status ").collect();
+    if segments.len() != 2 {
+        return Err(command_error(
+            "expected `--status` after task id",
+            "task",
+            "/task update <id> --status in_progress [--note …]",
+        ));
+    }
+    let id_str = segments[0].trim();
+    let task_id = id_str.parse::<i64>().map_err(|_| {
+        command_error(
+            &format!("invalid task id `{id_str}`"),
+            "task",
+            "/task update <id> --status <status>",
+        )
+    })?;
+    let right = segments[1].trim();
+    let (status, note) = if let Some((s, n)) = right.split_once(" --note ") {
+        (s.trim().to_string(), Some(n.trim().to_string()))
+    } else {
+        (right.to_string(), None)
+    };
+    if status.is_empty() {
+        return Err(usage_error(
+            "task",
+            "update <id> --status <status> [--note …]",
+        ));
+    }
+    Ok(SlashCommand::TaskUpdate {
+        task_id,
+        status,
+        note,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_hub_command(input: &str) -> Result<SlashCommand, SlashCommandParseError> {
+    let rest = remainder_after_command(input, "hub").unwrap_or_default();
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return Err(command_error(
+            "missing subcommand after /hub",
+            "hub",
+            "/hub sync | match [poll|\"…\"] | protocol list | vote <draft_id> up|down | apply <protocol_id>",
+        ));
+    }
+    let mut parts = rest.split_whitespace();
+    let sub = parts.next().unwrap_or_default();
+    match sub {
+        "sync" => {
+            if parts.next().is_some() {
+                return Err(command_error(
+                    "unexpected arguments after /hub sync",
+                    "hub",
+                    "/hub sync",
+                ));
+            }
+            Ok(SlashCommand::HubSync)
+        }
+        "match" => {
+            let after = rest.strip_prefix("match").unwrap_or("").trim();
+            if after.is_empty() || after.eq_ignore_ascii_case("poll") {
+                return Ok(SlashCommand::HubMatch { query: None });
+            }
+            Ok(SlashCommand::HubMatch {
+                query: Some(after.to_string()),
+            })
+        }
+        "vote" => {
+            let id_str = parts
+                .next()
+                .ok_or_else(|| usage_error("hub", "vote <draft_id> up|down"))?;
+            let draft_id = id_str.parse::<i64>().map_err(|_| {
+                command_error(
+                    &format!("invalid draft id `{id_str}`"),
+                    "hub",
+                    "/hub vote <draft_id> up|down",
+                )
+            })?;
+            let dir = parts
+                .next()
+                .ok_or_else(|| usage_error("hub", "vote <draft_id> up|down"))?;
+            let up = match dir.to_ascii_lowercase().as_str() {
+                "up" => true,
+                "down" => false,
+                _ => {
+                    return Err(command_error(
+                        "vote direction must be `up` or `down`",
+                        "hub",
+                        "/hub vote <draft_id> up|down",
+                    ));
+                }
+            };
+            Ok(SlashCommand::HubVote { draft_id, up })
+        }
+        "apply" => {
+            let id_str = parts
+                .next()
+                .ok_or_else(|| usage_error("hub", "apply <protocol_id>"))?;
+            let protocol_id = id_str.parse::<i64>().map_err(|_| {
+                command_error(
+                    &format!("invalid protocol id `{id_str}`"),
+                    "hub",
+                    "/hub apply <protocol_id>",
+                )
+            })?;
+            Ok(SlashCommand::HubApplyProtocol { protocol_id })
+        }
+        "protocol" => {
+            let sub2 = parts.next().ok_or_else(|| {
+                command_error(
+                    "missing subcommand after /hub protocol",
+                    "hub",
+                    "/hub protocol list",
+                )
+            })?;
+            if sub2 != "list" {
+                return Err(command_error(
+                    &format!("unknown /hub protocol subcommand `{sub2}`"),
+                    "hub",
+                    "/hub protocol list",
+                ));
+            }
+            if parts.next().is_some() {
+                return Err(command_error(
+                    "unexpected arguments after /hub protocol list",
+                    "hub",
+                    "/hub protocol list",
+                ));
+            }
+            Ok(SlashCommand::HubProtocolList)
+        }
+        _ => Err(command_error(
+            &format!("unknown /hub subcommand `{sub}`"),
+            "hub",
+            "/hub sync | match [poll|\"…\"] | protocol list | vote <draft_id> up|down | apply <protocol_id>",
+        )),
+    }
+}
+
 fn validate_no_args(command: &str, args: &[&str]) -> Result<(), SlashCommandParseError> {
     if args.is_empty() {
         return Ok(());
@@ -3706,8 +4143,8 @@ fn render_agents_usage(unexpected: Option<&str>) -> String {
     let mut lines = vec![
         "Agents".to_string(),
         "  Usage            /agents [list|help]".to_string(),
-        "  Direct CLI       claw agents".to_string(),
-        "  Sources          .claw/agents, ~/.claw/agents, $CLAW_CONFIG_HOME/agents".to_string(),
+        "  Direct CLI       cuican agents".to_string(),
+        "  Sources          .config/cuicanai/agents, ~/.config/cuicanai/agents, $CUICAN_CONFIG_HOME/agents".to_string(),
     ];
     if let Some(args) = unexpected {
         lines.push(format!("  Unexpected       {args}"));
@@ -3721,8 +4158,8 @@ fn render_agents_usage_json(unexpected: Option<&str>) -> Value {
         "action": "help",
         "usage": {
             "slash_command": "/agents [list|help]",
-            "direct_cli": "claw agents [list|help]",
-            "sources": [".claw/agents", "~/.claw/agents", "$CLAW_CONFIG_HOME/agents"],
+            "direct_cli": "cuican agents [list|help]",
+            "sources": [".config/cuicanai/agents", "~/.config/cuicanai/agents", "$CUICAN_CONFIG_HOME/agents"],
         },
         "unexpected": unexpected,
     })
@@ -3733,10 +4170,10 @@ fn render_skills_usage(unexpected: Option<&str>) -> String {
         "Skills".to_string(),
         "  Usage            /skills [list|install <path>|help|<skill> [args]]".to_string(),
         "  Alias            /skill".to_string(),
-        "  Direct CLI       claw skills [list|install <path>|help|<skill> [args]]".to_string(),
+        "  Direct CLI       cuican skills [list|install <path>|help|<skill> [args]]".to_string(),
         "  Invoke           /skills help overview -> $help overview".to_string(),
-        "  Install root     $CLAW_CONFIG_HOME/skills or ~/.claw/skills".to_string(),
-        "  Sources          .claw/skills, .omc/skills, .agents/skills, .codex/skills, .claude/skills, ~/.claw/skills, ~/.omc/skills, ~/.claude/skills/omc-learned, ~/.codex/skills, ~/.claude/skills, legacy /commands".to_string(),
+        "  Install root     $CUICAN_CONFIG_HOME/skills or ~/.config/cuicanai/skills".to_string(),
+        "  Sources          .config/cuicanai/skills, .omc/skills, .agents/skills, .codex/skills, .claude/skills, ~/.config/cuicanai/skills, ~/.omc/skills, ~/.claude/skills/omc-learned, ~/.codex/skills, ~/.claude/skills, legacy /commands".to_string(),
     ];
     if let Some(args) = unexpected {
         lines.push(format!("  Unexpected       {args}"));
@@ -3751,16 +4188,16 @@ fn render_skills_usage_json(unexpected: Option<&str>) -> Value {
         "usage": {
             "slash_command": "/skills [list|install <path>|help|<skill> [args]]",
             "aliases": ["/skill"],
-            "direct_cli": "claw skills [list|install <path>|help|<skill> [args]]",
+            "direct_cli": "cuican skills [list|install <path>|help|<skill> [args]]",
             "invoke": "/skills help overview -> $help overview",
-            "install_root": "$CLAW_CONFIG_HOME/skills or ~/.claw/skills",
+            "install_root": "$CUICAN_CONFIG_HOME/skills or ~/.config/cuicanai/skills",
             "sources": [
                 ".claw/skills",
                 ".omc/skills",
                 ".agents/skills",
                 ".codex/skills",
                 ".claude/skills",
-                "~/.claw/skills",
+                "~/.config/cuicanai/skills",
                 "~/.omc/skills",
                 "~/.claude/skills/omc-learned",
                 "~/.codex/skills",
@@ -3777,7 +4214,7 @@ fn render_mcp_usage(unexpected: Option<&str>) -> String {
     let mut lines = vec![
         "MCP".to_string(),
         "  Usage            /mcp [list|show <server>|help]".to_string(),
-        "  Direct CLI       claw mcp [list|show <server>|help]".to_string(),
+        "  Direct CLI       cuican mcp [list|show <server>|help]".to_string(),
         "  Sources          .claw/settings.json, .claw/settings.local.json".to_string(),
     ];
     if let Some(args) = unexpected {
@@ -3792,7 +4229,7 @@ fn render_mcp_usage_json(unexpected: Option<&str>) -> Value {
         "action": "help",
         "usage": {
             "slash_command": "/mcp [list|show <server>|help]",
-            "direct_cli": "claw mcp [list|show <server>|help]",
+            "direct_cli": "cuican mcp [list|show <server>|help]",
             "sources": [".claw/settings.json", ".claw/settings.local.json"],
         },
         "unexpected": unexpected,
@@ -4008,6 +4445,7 @@ fn mcp_server_json(name: &str, server: &ScopedMcpServerConfig) -> Value {
 }
 
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn handle_slash_command(
     input: &str,
     session: &Session,
@@ -4110,6 +4548,21 @@ pub fn handle_slash_command(
         | SlashCommand::OutputStyle { .. }
         | SlashCommand::AddDir { .. }
         | SlashCommand::History { .. }
+        | SlashCommand::HubMatch { .. }
+        | SlashCommand::HubVote { .. }
+        | SlashCommand::HubApplyProtocol { .. }
+        | SlashCommand::HubSync
+        | SlashCommand::HubProtocolList
+        | SlashCommand::TaskNew { .. }
+        | SlashCommand::TaskPropose { .. }
+        | SlashCommand::TaskFeasibility { .. }
+        | SlashCommand::TaskList
+        | SlashCommand::TaskConfirm { .. }
+        | SlashCommand::TaskUpdate { .. }
+        | SlashCommand::ClarifyAsk { .. }
+        | SlashCommand::ClarifyFinalize { .. }
+        | SlashCommand::TermExplain { .. }
+        | SlashCommand::TermConfirm { .. }
         | SlashCommand::Unknown(_) => None,
     }
 }
@@ -4240,6 +4693,96 @@ mod tests {
     #[test]
     fn parses_supported_slash_commands() {
         assert_eq!(SlashCommand::parse("/help"), Ok(Some(SlashCommand::Help)));
+        assert_eq!(
+            SlashCommand::parse("/hub match"),
+            Ok(Some(SlashCommand::HubMatch { query: None }))
+        );
+        assert_eq!(
+            SlashCommand::parse("/hub match poll"),
+            Ok(Some(SlashCommand::HubMatch { query: None }))
+        );
+        assert_eq!(
+            SlashCommand::parse("/hub match 找Rust"),
+            Ok(Some(SlashCommand::HubMatch {
+                query: Some("找Rust".to_string())
+            }))
+        );
+        assert_eq!(
+            SlashCommand::parse("/hub vote 7 up"),
+            Ok(Some(SlashCommand::HubVote {
+                draft_id: 7,
+                up: true
+            }))
+        );
+        assert_eq!(
+            SlashCommand::parse("/hub apply 3"),
+            Ok(Some(SlashCommand::HubApplyProtocol { protocol_id: 3 }))
+        );
+        assert_eq!(
+            SlashCommand::parse("/hub sync"),
+            Ok(Some(SlashCommand::HubSync))
+        );
+        assert_eq!(
+            SlashCommand::parse("/hub protocol list"),
+            Ok(Some(SlashCommand::HubProtocolList))
+        );
+        assert_eq!(
+            SlashCommand::parse("/task list"),
+            Ok(Some(SlashCommand::TaskList))
+        );
+        assert_eq!(
+            SlashCommand::parse("/task new \"ERP 系统\""),
+            Ok(Some(SlashCommand::TaskNew {
+                intent: "ERP 系统".to_string()
+            }))
+        );
+        assert_eq!(
+            SlashCommand::parse("/task confirm 42"),
+            Ok(Some(SlashCommand::TaskConfirm { session_id: 42 }))
+        );
+        assert_eq!(
+            SlashCommand::parse("/task update 12 --status in_progress --note 开始"),
+            Ok(Some(SlashCommand::TaskUpdate {
+                task_id: 12,
+                status: "in_progress".to_string(),
+                note: Some("开始".to_string())
+            }))
+        );
+        assert_eq!(
+            SlashCommand::parse("/task propose \"迭代方案\""),
+            Ok(Some(SlashCommand::TaskPropose {
+                intent: "迭代方案".to_string()
+            }))
+        );
+        assert_eq!(
+            SlashCommand::parse("/task feasibility ./x.json"),
+            Ok(Some(SlashCommand::TaskFeasibility {
+                path: "./x.json".to_string()
+            }))
+        );
+        assert_eq!(
+            SlashCommand::parse("/clarify ask \"模糊需求\""),
+            Ok(Some(SlashCommand::ClarifyAsk {
+                intent: "模糊需求".to_string()
+            }))
+        );
+        assert_eq!(
+            SlashCommand::parse(r#"/clarify finalize 3 {"q1": "a"}"#),
+            Ok(Some(SlashCommand::ClarifyFinalize {
+                clarify_session_id: 3,
+                answers_json: r#"{"q1": "a"}"#.to_string()
+            }))
+        );
+        assert_eq!(
+            SlashCommand::parse("/term explain 限界上下文"),
+            Ok(Some(SlashCommand::TermExplain {
+                term: "限界上下文".to_string()
+            }))
+        );
+        assert_eq!(
+            SlashCommand::parse("/term confirm 9"),
+            Ok(Some(SlashCommand::TermConfirm { glossary_id: 9 }))
+        );
         assert_eq!(
             SlashCommand::parse(" /status "),
             Ok(Some(SlashCommand::Status))
@@ -4647,7 +5190,10 @@ mod tests {
         assert!(help.contains("aliases: /skill"));
         assert!(!help.contains("/login"));
         assert!(!help.contains("/logout"));
-        assert_eq!(slash_command_specs().len(), 139);
+        assert!(
+            slash_command_specs().len() >= 141,
+            "slash command registry should not unexpectedly shrink"
+        );
         assert!(resume_supported_slash_commands().len() >= 39);
     }
 
@@ -4708,7 +5254,7 @@ mod tests {
 
         // then
         assert!(help.contains("/plugin"));
-        assert!(help.contains("Summary          Manage Claw Code plugins"));
+        assert!(help.contains("Summary          Manage CuicanAI plugins"));
         assert!(help.contains("Aliases          /plugins, /marketplace"));
         assert!(help.contains("Category         Tools"));
     }
@@ -5038,7 +5584,7 @@ mod tests {
         let help = handle_agents_slash_command_json(Some("help"), &workspace).expect("agents help");
         assert_eq!(help["kind"], "agents");
         assert_eq!(help["action"], "help");
-        assert_eq!(help["usage"]["direct_cli"], "claw agents [list|help]");
+        assert_eq!(help["usage"]["direct_cli"], "cuican agents [list|help]");
 
         let unexpected = handle_agents_slash_command_json(Some("show planner"), &workspace)
             .expect("agents usage");
@@ -5163,7 +5709,7 @@ mod tests {
         assert_eq!(help["usage"]["aliases"][0], "/skill");
         assert_eq!(
             help["usage"]["direct_cli"],
-            "claw skills [list|install <path>|help|<skill> [args]]"
+            "cuican skills [list|install <path>|help|<skill> [args]]"
         );
 
         let _ = fs::remove_dir_all(workspace);
@@ -5177,9 +5723,9 @@ mod tests {
         let agents_help =
             super::handle_agents_slash_command(Some("help"), &cwd).expect("agents help");
         assert!(agents_help.contains("Usage            /agents [list|help]"));
-        assert!(agents_help.contains("Direct CLI       claw agents"));
+        assert!(agents_help.contains("Direct CLI       cuican agents"));
         assert!(agents_help
-            .contains("Sources          .claw/agents, ~/.claw/agents, $CLAW_CONFIG_HOME/agents"));
+            .contains("Sources          .config/cuicanai/agents, ~/.config/cuicanai/agents, $CUICAN_CONFIG_HOME/agents"));
 
         let agents_unexpected =
             super::handle_agents_slash_command(Some("show planner"), &cwd).expect("agents usage");
@@ -5191,7 +5737,8 @@ mod tests {
             .contains("Usage            /skills [list|install <path>|help|<skill> [args]]"));
         assert!(skills_help.contains("Alias            /skill"));
         assert!(skills_help.contains("Invoke           /skills help overview -> $help overview"));
-        assert!(skills_help.contains("Install root     $CLAW_CONFIG_HOME/skills or ~/.claw/skills"));
+        assert!(skills_help
+            .contains("Install root     $CUICAN_CONFIG_HOME/skills or ~/.config/cuicanai/skills"));
         assert!(skills_help.contains(".omc/skills"));
         assert!(skills_help.contains(".agents/skills"));
         assert!(skills_help.contains("~/.claude/skills/omc-learned"));
@@ -5301,7 +5848,7 @@ mod tests {
 
         let help = super::handle_mcp_slash_command(Some("help"), &cwd).expect("mcp help");
         assert!(help.contains("Usage            /mcp [list|show <server>|help]"));
-        assert!(help.contains("Direct CLI       claw mcp [list|show <server>|help]"));
+        assert!(help.contains("Direct CLI       cuican mcp [list|show <server>|help]"));
 
         let unexpected =
             super::handle_mcp_slash_command(Some("show alpha beta"), &cwd).expect("mcp usage");

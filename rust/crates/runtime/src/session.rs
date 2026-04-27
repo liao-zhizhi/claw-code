@@ -102,6 +102,12 @@ pub struct Session {
     /// Timestamp of last successful health check (ROADMAP #38)
     pub last_health_check_ms: Option<u64>,
     pub model: Option<String>,
+    /// Latest goal text for goal-run / Hub workflows (session JSONL `session_meta`).
+    pub goal_text: Option<String>,
+    /// Wall-clock ms when `goal_text` was last set.
+    pub goal_updated_at_ms: Option<u64>,
+    /// Active goal-run identifier under `<session_stem>.runs/<run_id>/`, if any.
+    pub active_run_id: Option<String>,
     persistence: Option<SessionPersistence>,
 }
 
@@ -117,6 +123,9 @@ impl PartialEq for Session {
             && self.workspace_root == other.workspace_root
             && self.prompt_history == other.prompt_history
             && self.last_health_check_ms == other.last_health_check_ms
+            && self.goal_text == other.goal_text
+            && self.goal_updated_at_ms == other.goal_updated_at_ms
+            && self.active_run_id == other.active_run_id
     }
 }
 
@@ -170,6 +179,9 @@ impl Session {
             prompt_history: Vec::new(),
             last_health_check_ms: None,
             model: None,
+            goal_text: None,
+            goal_updated_at_ms: None,
+            active_run_id: None,
             persistence: None,
         }
     }
@@ -274,6 +286,9 @@ impl Session {
             prompt_history: self.prompt_history.clone(),
             last_health_check_ms: self.last_health_check_ms,
             model: self.model.clone(),
+            goal_text: self.goal_text.clone(),
+            goal_updated_at_ms: self.goal_updated_at_ms,
+            active_run_id: None,
             persistence: None,
         }
     }
@@ -326,6 +341,24 @@ impl Session {
                         .map(SessionPromptEntry::to_jsonl_record)
                         .collect(),
                 ),
+            );
+        }
+        if let Some(goal_text) = &self.goal_text {
+            object.insert(
+                "goal_text".to_string(),
+                JsonValue::String(goal_text.clone()),
+            );
+        }
+        if let Some(ms) = self.goal_updated_at_ms {
+            object.insert(
+                "goal_updated_at_ms".to_string(),
+                JsonValue::Number(i64_from_u64(ms, "goal_updated_at_ms")?),
+            );
+        }
+        if let Some(run_id) = &self.active_run_id {
+            object.insert(
+                "active_run_id".to_string(),
+                JsonValue::String(run_id.clone()),
             );
         }
         Ok(JsonValue::Object(object))
@@ -386,6 +419,18 @@ impl Session {
             .get("model")
             .and_then(JsonValue::as_str)
             .map(String::from);
+        let goal_text = object
+            .get("goal_text")
+            .and_then(JsonValue::as_str)
+            .map(String::from);
+        let goal_updated_at_ms = object
+            .get("goal_updated_at_ms")
+            .map(|value| required_u64_from_value(value, "goal_updated_at_ms"))
+            .transpose()?;
+        let active_run_id = object
+            .get("active_run_id")
+            .and_then(JsonValue::as_str)
+            .map(String::from);
         Ok(Self {
             version,
             session_id,
@@ -398,10 +443,14 @@ impl Session {
             prompt_history,
             last_health_check_ms: None,
             model,
+            goal_text,
+            goal_updated_at_ms,
+            active_run_id,
             persistence: None,
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     fn from_jsonl(contents: &str) -> Result<Self, SessionError> {
         let mut version = SESSION_VERSION;
         let mut session_id = None;
@@ -413,6 +462,9 @@ impl Session {
         let mut workspace_root = None;
         let mut model = None;
         let mut prompt_history = Vec::new();
+        let mut goal_text = None;
+        let mut goal_updated_at_ms = None;
+        let mut active_run_id = None;
 
         for (line_number, raw_line) in contents.lines().enumerate() {
             let line = raw_line.trim();
@@ -453,6 +505,18 @@ impl Session {
                         .map(PathBuf::from);
                     model = object
                         .get("model")
+                        .and_then(JsonValue::as_str)
+                        .map(String::from);
+                    goal_text = object
+                        .get("goal_text")
+                        .and_then(JsonValue::as_str)
+                        .map(String::from);
+                    if let Some(value) = object.get("goal_updated_at_ms") {
+                        goal_updated_at_ms =
+                            Some(required_u64_from_value(value, "goal_updated_at_ms")?);
+                    }
+                    active_run_id = object
+                        .get("active_run_id")
                         .and_then(JsonValue::as_str)
                         .map(String::from);
                 }
@@ -499,6 +563,9 @@ impl Session {
             prompt_history,
             last_health_check_ms: None,
             model,
+            goal_text,
+            goal_updated_at_ms,
+            active_run_id,
             persistence: None,
         })
     }
@@ -606,6 +673,24 @@ impl Session {
         }
         if let Some(model) = &self.model {
             object.insert("model".to_string(), JsonValue::String(model.clone()));
+        }
+        if let Some(goal_text) = &self.goal_text {
+            object.insert(
+                "goal_text".to_string(),
+                JsonValue::String(goal_text.clone()),
+            );
+        }
+        if let Some(ms) = self.goal_updated_at_ms {
+            object.insert(
+                "goal_updated_at_ms".to_string(),
+                JsonValue::Number(i64_from_u64(ms, "goal_updated_at_ms")?),
+            );
+        }
+        if let Some(run_id) = &self.active_run_id {
+            object.insert(
+                "active_run_id".to_string(),
+                JsonValue::String(run_id.clone()),
+            );
         }
         Ok(JsonValue::Object(object))
     }

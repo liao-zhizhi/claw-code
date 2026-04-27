@@ -1,4 +1,4 @@
-//! Core runtime primitives for the `claw` CLI and supporting crates.
+//! Core runtime primitives for the `cuican` CLI and supporting crates.
 //!
 //! This crate owns session persistence, permission evaluation, prompt assembly,
 //! MCP plumbing, tool-facing file operations, and the core conversation loop
@@ -16,6 +16,7 @@ mod file_ops;
 mod git_context;
 pub mod green_contract;
 mod hooks;
+pub mod intent_os;
 mod json;
 mod lane_events;
 pub mod lsp_client;
@@ -81,6 +82,13 @@ pub use file_ops::{
 pub use git_context::{GitCommitEntry, GitContext};
 pub use hooks::{
     HookAbortSignal, HookEvent, HookProgressEvent, HookProgressReporter, HookRunResult, HookRunner,
+};
+pub use intent_os::{
+    adapt_provider_request, build_trace, evaluate_policy, execute_rollback, observe_run,
+    record_journal, render_decision_report, route_intent, run_intent_os_skeleton,
+    ActionJournalEntry, DecisionTrace, IntentInput, IntentOsObservation, IntentOsRunResult,
+    IntentRiskTier, PolicyDecision, ProviderRequest, RollbackMode, RollbackResult, RoutedPlan,
+    RoutedPlanStep,
 };
 pub use lane_events::{
     dedupe_superseded_commit_events, LaneCommitProvenance, LaneEvent, LaneEventBlocker,

@@ -6,9 +6,13 @@
     clippy::unnecessary_wraps,
     clippy::unused_self
 )]
+mod config;
+mod goal_run;
+mod hub;
 mod init;
 mod input;
 mod render;
+mod task_hub;
 
 use std::collections::BTreeSet;
 use std::env;
@@ -30,6 +34,7 @@ use api::{
     StreamEvent as ApiStreamEvent, ToolChoice, ToolDefinition, ToolResultContentBlock,
 };
 
+use crate::config::{load_config, load_config_if_exists};
 use commands::{
     classify_skills_slash_command, handle_agents_slash_command, handle_agents_slash_command_json,
     handle_mcp_slash_command, handle_mcp_slash_command_json, handle_plugins_slash_command,
@@ -38,17 +43,27 @@ use commands::{
     slash_command_specs, validate_slash_command_input, SkillSlashDispatch, SlashCommand,
 };
 use compat_harness::{extract_manifest, UpstreamPaths};
+use cuican_memory::memory::{
+    self, dream_cards, format_indexed_list, memory_block_on, tail_entries_sync,
+    ExactMemoryDocument, MemoryBundle, MemoryBundleError,
+};
 use init::initialize_repo;
 use plugins::{PluginHooks, PluginManager, PluginManagerConfig, PluginRegistry};
 use render::{MarkdownStreamState, Spinner, TerminalRenderer};
 use runtime::{
-    check_base_commit, format_stale_base_warning, format_usd, load_oauth_credentials,
-    load_system_prompt, pricing_for_model, resolve_expected_base, resolve_sandbox_status,
-    ApiClient, ApiRequest, AssistantEvent, CompactionConfig, ConfigLoader, ConfigSource,
-    ContentBlock, ConversationMessage, ConversationRuntime, McpServer, McpServerManager,
-    McpServerSpec, McpTool, MessageRole, ModelPricing, PermissionMode, PermissionPolicy,
-    ProjectContext, PromptCacheEvent, ResolvedPermissionMode, RuntimeError, Session, TokenUsage,
-    ToolError, ToolExecutor, UsageTracker,
+    check_base_commit, format_stale_base_warning, format_usd,
+    intent_os::{
+        execute_rollback, infer_intent_risk_tier_from_goal, max_intent_risk_strictness,
+        parse_intent_risk_tier, provider_slug_for_model, render_decision_report,
+        run_intent_os_skeleton, stable_intent_id_from_goal, ActionJournalEntry, IntentInput,
+        IntentOsRunResult, IntentRiskTier, RollbackMode,
+    },
+    load_oauth_credentials, load_system_prompt, pricing_for_model, resolve_expected_base,
+    resolve_sandbox_status, ApiClient, ApiRequest, AssistantEvent, CompactionConfig, ConfigLoader,
+    ConfigSource, ContentBlock, ConversationMessage, ConversationRuntime, McpServer,
+    McpServerManager, McpServerSpec, McpTool, MessageRole, ModelPricing, PermissionMode,
+    PermissionPolicy, ProjectContext, PromptCacheEvent, ResolvedPermissionMode, RuntimeError,
+    Session, TokenUsage, ToolError, ToolExecutor, UsageTracker,
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -98,6 +113,10 @@ const CLI_OPTION_SUGGESTIONS: &[&str] = &[
     "--print",
     "--compact",
     "--base-commit",
+    "--intent-os",
+    "--intent-os-risk-tier",
+    "--intent-os-intent-id",
+    "--intent-os-approve",
     "-p",
 ];
 
@@ -106,6 +125,17 @@ type RuntimePluginStateBuildOutput = (
     Option<Arc<Mutex<RuntimeMcpState>>>,
     Vec<RuntimeToolDefinition>,
 );
+
+fn action_requires_cuican_config(action: &CliAction) -> bool {
+    matches!(
+        action,
+        CliAction::Prompt { .. }
+            | CliAction::Repl { .. }
+            | CliAction::ResumeSession { .. }
+            | CliAction::GoalRun { .. }
+            | CliAction::GoalContinue { .. }
+    )
+}
 
 fn main() {
     if let Err(error) = run() {
@@ -125,13 +155,13 @@ fn main() {
                     "error": message,
                 })
             );
-        } else if message.contains("`claw --help`") {
+        } else if message.contains("`cuican --help`") {
             eprintln!("error: {message}");
         } else {
             eprintln!(
                 "error: {message}
 
-Run `claw --help` for usage."
+Run `cuican --help` for usage."
             );
         }
         std::process::exit(1);
@@ -177,9 +207,412 @@ fn merge_prompt_with_stdin(prompt: &str, stdin_content: Option<&str>) -> String 
     format!("{prompt}\n\n{trimmed}")
 }
 
+fn intent_os_journal_path(session_path: &Path) -> PathBuf {
+    let dir = session_path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = session_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("session");
+    dir.join(format!("{stem}.intent-os.journal.jsonl"))
+}
+
+fn intent_os_subcommand_usage() -> String {
+    "Usage:\n  cuican intent-os run --goal <TEXT> [--intent-id ID] [--risk-tier auto|human_required|never_auto] [--model MODEL]\n  cuican intent-os rollback --journal-json '<json>' [--execute]\n\n\
+For LLM turns, add: --intent-os [--intent-os-risk-tier TIER] [--intent-os-intent-id ID] [--intent-os-approve]"
+        .to_string()
+}
+
+fn parse_intent_os_run_flags(
+    args: &[String],
+    default_model: &str,
+) -> Result<(String, Option<String>, IntentRiskTier, String), String> {
+    let mut goal: Option<String> = None;
+    let mut intent_id: Option<String> = None;
+    let mut risk_tier = IntentRiskTier::Auto;
+    let mut model = default_model.to_string();
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--goal" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value for --goal".to_string())?;
+                goal = Some(value.clone());
+                i += 2;
+            }
+            flag if flag.starts_with("--goal=") => {
+                let rest = flag.strip_prefix("--goal=").unwrap_or("");
+                if rest.is_empty() {
+                    return Err("empty value for --goal=".to_string());
+                }
+                goal = Some(rest.to_string());
+                i += 1;
+            }
+            "--intent-id" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value for --intent-id".to_string())?;
+                intent_id = Some(value.clone());
+                i += 2;
+            }
+            flag if flag.starts_with("--intent-id=") => {
+                let rest = flag.strip_prefix("--intent-id=").unwrap_or("");
+                if rest.is_empty() {
+                    return Err("empty value for --intent-id=".to_string());
+                }
+                intent_id = Some(rest.to_string());
+                i += 1;
+            }
+            "--risk-tier" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value for --risk-tier".to_string())?;
+                risk_tier = parse_intent_risk_tier(value)?;
+                i += 2;
+            }
+            flag if flag.starts_with("--risk-tier=") => {
+                let rest = flag.strip_prefix("--risk-tier=").unwrap_or("");
+                risk_tier = parse_intent_risk_tier(rest)?;
+                i += 1;
+            }
+            "--model" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value for --model".to_string())?;
+                model = resolve_model_alias_with_config(value);
+                i += 2;
+            }
+            flag if flag.starts_with("--model=") => {
+                let rest = flag.strip_prefix("--model=").unwrap_or("");
+                if rest.is_empty() {
+                    return Err("empty value for --model=".to_string());
+                }
+                model = resolve_model_alias_with_config(rest);
+                i += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown intent-os run option: {other}"));
+            }
+            other => {
+                return Err(format!(
+                    "unexpected intent-os run argument: {other} (options start with --)"
+                ));
+            }
+        }
+    }
+    let goal = goal.ok_or_else(|| "intent-os run requires --goal <TEXT>".to_string())?;
+    Ok((goal, intent_id, risk_tier, model))
+}
+
+fn parse_intent_os_rollback_flags(args: &[String]) -> Result<(ActionJournalEntry, bool), String> {
+    let mut journal_json: Option<String> = None;
+    let mut execute = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--journal-json" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value for --journal-json".to_string())?;
+                journal_json = Some(value.clone());
+                i += 2;
+            }
+            flag if flag.starts_with("--journal-json=") => {
+                journal_json = Some(flag["--journal-json=".len()..].to_string());
+                i += 1;
+            }
+            "--journal-file" => {
+                let path = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value for --journal-file".to_string())?;
+                let raw = fs::read_to_string(path)
+                    .map_err(|e| format!("failed to read --journal-file {path}: {e}"))?;
+                journal_json = Some(raw);
+                i += 2;
+            }
+            "--execute" => {
+                execute = true;
+                i += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown intent-os rollback option: {other}"));
+            }
+            other => {
+                return Err(format!("unexpected intent-os rollback argument: {other}"));
+            }
+        }
+    }
+    let raw = journal_json.ok_or_else(|| {
+        "intent-os rollback requires --journal-json or --journal-file".to_string()
+    })?;
+    let journal: ActionJournalEntry =
+        serde_json::from_str(raw.trim()).map_err(|e| format!("invalid journal json: {e}"))?;
+    Ok((journal, execute))
+}
+
+fn parse_intent_os_args(
+    parts: &[String],
+    default_model: &str,
+    output_format: CliOutputFormat,
+) -> Result<CliAction, String> {
+    if parts.is_empty() || is_help_flag(&parts[0]) {
+        return Err(intent_os_subcommand_usage());
+    }
+    match parts[0].as_str() {
+        "run" => {
+            let (goal, intent_id, risk_tier, model) =
+                parse_intent_os_run_flags(&parts[1..], default_model)?;
+            Ok(CliAction::IntentOsRun {
+                goal,
+                intent_id,
+                risk_tier,
+                model,
+                output_format,
+            })
+        }
+        "rollback" => {
+            let (journal, execute) = parse_intent_os_rollback_flags(&parts[1..])?;
+            Ok(CliAction::IntentOsRollback {
+                journal,
+                execute,
+                output_format,
+            })
+        }
+        _ => Err(format!(
+            "unknown intent-os subcommand '{}'\n{}",
+            parts[0],
+            intent_os_subcommand_usage()
+        )),
+    }
+}
+
+fn goal_subcommand_usage() -> String {
+    "cuican goal commands:\n  goal run --session <session-id-or-path> --goal <text> [global flags]\n  goal continue <run-directory> [global flags]\n  goal status <run-directory>\n\nRun directory is <session_stem>.runs/<run_id>/ next to the session file.\nOptional checklist: .claw/goal-run.toml (skipped if missing or empty checklist)."
+        .to_string()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_goal_run_flags(
+    parts: &[String],
+    model: String,
+    output_format: CliOutputFormat,
+    allowed_tools: Option<AllowedToolSet>,
+    permission_mode: PermissionMode,
+    compact: bool,
+    base_commit: Option<String>,
+    reasoning_effort: Option<String>,
+    allow_broad_cwd: bool,
+    intent_os: Option<IntentOsTurnConfig>,
+) -> Result<CliAction, String> {
+    let mut session_reference: Option<String> = None;
+    let mut goal: Option<String> = None;
+    let mut i = 0usize;
+    while i < parts.len() {
+        match parts[i].as_str() {
+            "--session" => {
+                let value = parts
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value for --session".to_string())?;
+                session_reference = Some(value.clone());
+                i += 2;
+            }
+            flag if flag.starts_with("--session=") => {
+                let rest_flag = flag
+                    .strip_prefix("--session=")
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if rest_flag.is_empty() {
+                    return Err("empty value for --session=".to_string());
+                }
+                session_reference = Some(rest_flag);
+                i += 1;
+            }
+            "--goal" => {
+                let value = parts
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value for --goal".to_string())?;
+                goal = Some(value.clone());
+                i += 2;
+            }
+            flag if flag.starts_with("--goal=") => {
+                let rest_flag = flag.strip_prefix("--goal=").unwrap_or("").to_string();
+                if rest_flag.trim().is_empty() {
+                    return Err("empty value for --goal=".to_string());
+                }
+                goal = Some(rest_flag);
+                i += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown goal run option: {other}"));
+            }
+            other => {
+                return Err(format!("unexpected goal run argument: {other}"));
+            }
+        }
+    }
+    let session_reference =
+        session_reference.ok_or_else(|| "goal run requires --session".to_string())?;
+    let goal = goal.ok_or_else(|| "goal run requires --goal".to_string())?;
+    if goal.trim().is_empty() {
+        return Err("goal run: --goal must not be empty".to_string());
+    }
+    Ok(CliAction::GoalRun {
+        session_reference,
+        goal,
+        model,
+        output_format,
+        allowed_tools,
+        permission_mode,
+        compact,
+        base_commit,
+        reasoning_effort,
+        allow_broad_cwd,
+        intent_os,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_goal_args(
+    parts: &[String],
+    model: String,
+    output_format: CliOutputFormat,
+    allowed_tools: Option<AllowedToolSet>,
+    permission_mode: PermissionMode,
+    compact: bool,
+    base_commit: Option<String>,
+    reasoning_effort: Option<String>,
+    allow_broad_cwd: bool,
+    intent_os: Option<IntentOsTurnConfig>,
+) -> Result<CliAction, String> {
+    if parts.is_empty() || is_help_flag(&parts[0]) {
+        return Err(goal_subcommand_usage());
+    }
+    match parts[0].as_str() {
+        "run" => parse_goal_run_flags(
+            &parts[1..],
+            model,
+            output_format,
+            allowed_tools,
+            permission_mode,
+            compact,
+            base_commit,
+            reasoning_effort,
+            allow_broad_cwd,
+            intent_os,
+        ),
+        "continue" => {
+            if parts.len() < 2 {
+                return Err("goal continue requires <run-directory>".to_string());
+            }
+            if parts.len() > 2 && !parts[2].starts_with('-') {
+                return Err("goal continue: unexpected extra arguments (pass global flags before subcommand)".to_string());
+            }
+            let run_dir = PathBuf::from(&parts[1]);
+            Ok(CliAction::GoalContinue {
+                run_dir,
+                model,
+                output_format,
+                allowed_tools,
+                permission_mode,
+                compact,
+                base_commit,
+                reasoning_effort,
+                allow_broad_cwd,
+            })
+        }
+        "status" => {
+            if parts.len() < 2 {
+                return Err("goal status requires <run-directory>".to_string());
+            }
+            if parts.len() > 2 {
+                return Err("goal status: unexpected extra arguments".to_string());
+            }
+            let run_dir = PathBuf::from(&parts[1]);
+            Ok(CliAction::GoalStatus {
+                run_dir,
+                output_format,
+            })
+        }
+        other => Err(format!(
+            "unknown goal subcommand '{other}'\n{}",
+            goal_subcommand_usage()
+        )),
+    }
+}
+
+fn run_intent_os_run_action(
+    goal: String,
+    intent_id: Option<String>,
+    risk_tier: IntentRiskTier,
+    model: &str,
+    output_format: CliOutputFormat,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let id = intent_id.unwrap_or_else(|| stable_intent_id_from_goal(&goal));
+    let input = IntentInput {
+        intent_id: id,
+        goal,
+        risk_tier,
+    };
+    let provider = provider_slug_for_model(model);
+    let result = run_intent_os_skeleton(input, provider, model);
+    match output_format {
+        CliOutputFormat::Text => println!("{}", render_decision_report(&result)),
+        CliOutputFormat::Json => println!(
+            "{}",
+            serde_json::to_string_pretty(&result)
+                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
+        ),
+    }
+    if !result.policy_decision.allow {
+        std::process::exit(2);
+    }
+    Ok(())
+}
+
+fn run_intent_os_rollback_action(
+    journal: &ActionJournalEntry,
+    execute: bool,
+    output_format: CliOutputFormat,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mode = if execute {
+        RollbackMode::Execute
+    } else {
+        RollbackMode::DryRun
+    };
+    let rollback = execute_rollback(journal, mode);
+    match output_format {
+        CliOutputFormat::Text => {
+            println!(
+                "Intent OS rollback ({:?})\naction_id: {}\nsuccess: {}\nsummary: {}\nrestored_state: {}",
+                rollback.mode,
+                rollback.action_id,
+                rollback.success,
+                rollback.summary,
+                rollback.restored_state
+            );
+        }
+        CliOutputFormat::Json => println!(
+            "{}",
+            serde_json::to_string_pretty(&rollback)
+                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
+        ),
+    }
+    if !rollback.success {
+        std::process::exit(2);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().skip(1).collect();
-    match parse_args(&args)? {
+    let action = parse_args(&args)?;
+    // `load_config()` runs `cuican-setup` when `config.toml` is missing (see `config.rs`).
+    if action_requires_cuican_config(&action) {
+        load_config().map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    }
+    match action {
         CliAction::DumpManifests {
             output_format,
             manifests_dir,
@@ -229,6 +662,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             base_commit,
             reasoning_effort,
             allow_broad_cwd,
+            intent_os,
         } => {
             enforce_broad_cwd_policy(allow_broad_cwd, output_format)?;
             run_stale_base_preflight(base_commit.as_deref());
@@ -243,11 +677,63 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 None
             };
             let effective_prompt = merge_prompt_with_stdin(&prompt, stdin_context.as_deref());
-            let mut cli = LiveCli::new(model, true, allowed_tools, permission_mode)?;
+            let mut cli = LiveCli::new(model, true, allowed_tools, permission_mode, intent_os)?;
             cli.set_reasoning_effort(reasoning_effort);
             cli.run_turn_with_output(&effective_prompt, output_format, compact)?;
         }
         CliAction::Doctor { output_format } => run_doctor(output_format)?,
+        CliAction::HubMatch { query } => {
+            hub::run_hub_match(query.as_deref())?;
+        }
+        CliAction::HubVote { draft_id, up } => {
+            task_hub::run_hub_vote(draft_id, up)?;
+        }
+        CliAction::HubApplyProtocol { protocol_id } => {
+            task_hub::run_hub_apply(protocol_id)?;
+        }
+        CliAction::HubSync => {
+            task_hub::run_hub_sync()?;
+        }
+        CliAction::HubProtocolList => {
+            task_hub::run_hub_protocol_list()?;
+        }
+        CliAction::TaskNew { intent } => {
+            task_hub::run_task_new(&intent)?;
+        }
+        CliAction::TaskList => {
+            task_hub::run_task_list()?;
+        }
+        CliAction::TaskConfirm { session_id } => {
+            task_hub::run_task_confirm(session_id)?;
+        }
+        CliAction::TaskUpdate {
+            task_id,
+            status,
+            note,
+        } => {
+            task_hub::run_task_update(task_id, &status, note.as_deref())?;
+        }
+        CliAction::TaskPropose { intent } => {
+            task_hub::run_task_propose(&intent)?;
+        }
+        CliAction::TaskFeasibility { path } => {
+            task_hub::run_task_feasibility(&path)?;
+        }
+        CliAction::ClarifyAsk { intent } => {
+            task_hub::run_clarify_ask(&intent)?;
+        }
+        CliAction::ClarifyFinalize {
+            clarify_session_id,
+            answers_json,
+        } => {
+            task_hub::run_clarify_finalize(clarify_session_id, &answers_json)?;
+        }
+        CliAction::TermExplain { term } => {
+            task_hub::run_term_explain(&term)?;
+        }
+        CliAction::TermConfirm { glossary_id } => {
+            task_hub::run_term_confirm(glossary_id)?;
+        }
         CliAction::State { output_format } => run_worker_state(output_format)?,
         CliAction::Init { output_format } => run_init(output_format)?,
         CliAction::Export {
@@ -262,6 +748,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             base_commit,
             reasoning_effort,
             allow_broad_cwd,
+            intent_os,
         } => run_repl(
             model,
             allowed_tools,
@@ -269,10 +756,426 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             base_commit,
             reasoning_effort,
             allow_broad_cwd,
+            intent_os,
         )?,
+        CliAction::IntentOsRun {
+            goal,
+            intent_id,
+            risk_tier,
+            model,
+            output_format,
+        } => run_intent_os_run_action(goal, intent_id, risk_tier, &model, output_format)?,
+        CliAction::IntentOsRollback {
+            journal,
+            execute,
+            output_format,
+        } => run_intent_os_rollback_action(&journal, execute, output_format)?,
+        CliAction::GoalRun {
+            session_reference,
+            goal,
+            model,
+            output_format,
+            allowed_tools,
+            permission_mode,
+            compact,
+            base_commit,
+            reasoning_effort,
+            allow_broad_cwd,
+            intent_os,
+        } => run_goal_run(
+            &session_reference,
+            &goal,
+            model,
+            output_format,
+            allowed_tools,
+            permission_mode,
+            compact,
+            base_commit.as_deref(),
+            reasoning_effort.as_deref(),
+            allow_broad_cwd,
+            intent_os,
+        )?,
+        CliAction::GoalContinue {
+            run_dir,
+            model,
+            output_format,
+            allowed_tools,
+            permission_mode,
+            compact,
+            base_commit,
+            reasoning_effort,
+            allow_broad_cwd,
+        } => run_goal_continue(
+            &run_dir,
+            model,
+            output_format,
+            allowed_tools,
+            permission_mode,
+            compact,
+            base_commit.as_deref(),
+            reasoning_effort.as_deref(),
+            allow_broad_cwd,
+        )?,
+        CliAction::GoalStatus {
+            run_dir,
+            output_format,
+        } => run_goal_status(&run_dir, output_format)?,
         CliAction::HelpTopic(topic) => print_help_topic(topic),
         CliAction::Help { output_format } => print_help(output_format)?,
     }
+    Ok(())
+}
+
+/// When set, every LLM-bound turn runs the Intent OS policy gate before contacting the provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IntentOsTurnConfig {
+    risk_tier: IntentRiskTier,
+    intent_id: Option<String>,
+    bypass_human_gate: bool,
+    /// When true (only `--intent-os` without `--intent-os-risk-tier`), combine NL inference with the floor tier.
+    infer_risk_from_goal: bool,
+}
+
+fn build_cli_intent_os_turn(
+    enabled: bool,
+    tier: Option<IntentRiskTier>,
+    id: Option<String>,
+    approve: bool,
+    infer_risk_from_goal: bool,
+) -> Option<IntentOsTurnConfig> {
+    if enabled || tier.is_some() || id.is_some() {
+        Some(IntentOsTurnConfig {
+            risk_tier: tier.unwrap_or(IntentRiskTier::Auto),
+            intent_id: id,
+            bypass_human_gate: approve,
+            infer_risk_from_goal: infer_risk_from_goal && enabled,
+        })
+    } else {
+        None
+    }
+}
+
+fn intent_os_approved_from_snapshot(
+    snap: &goal_run::GoalRunIntentOsSnapshot,
+) -> IntentOsTurnConfig {
+    IntentOsTurnConfig {
+        risk_tier: snap.risk_tier,
+        intent_id: snap.intent_id.clone(),
+        bypass_human_gate: true,
+        infer_risk_from_goal: snap.infer_risk_from_goal,
+    }
+}
+
+fn clear_session_active_run(session_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let mut session = Session::load_from_path(session_path)?;
+    session.active_run_id = None;
+    session.save_to_path(session_path)?;
+    Ok(())
+}
+
+fn goal_run_finalize_success(
+    run_dir: &Path,
+    session_path: &Path,
+    checklist: &[goal_run::ChecklistItemOutcome],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let ok = checklist.iter().all(|c| c.ok);
+    goal_run::write_outcome(
+        run_dir,
+        &goal_run::GoalRunOutcome {
+            ok,
+            summary: None,
+            checklist: checklist.to_vec(),
+        },
+    )
+    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    let phase = if ok {
+        goal_run::GoalRunPhase::Done
+    } else {
+        goal_run::GoalRunPhase::Failed
+    };
+    goal_run::write_state(
+        run_dir,
+        &goal_run::GoalRunState {
+            phase,
+            detail: None,
+        },
+    )
+    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    clear_session_active_run(session_path)?;
+    Ok(())
+}
+
+fn run_goal_status(
+    run_dir: &Path,
+    output_format: CliOutputFormat,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let meta =
+        goal_run::read_meta(run_dir).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    let state =
+        goal_run::read_state(run_dir).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    let outcome_path = run_dir.join("outcome.json");
+    let outcome: Option<goal_run::GoalRunOutcome> = if outcome_path.is_file() {
+        let raw = fs::read_to_string(&outcome_path)?;
+        Some(serde_json::from_str(&raw)?)
+    } else {
+        None
+    };
+    match output_format {
+        CliOutputFormat::Json => println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "meta": meta,
+                "state": state,
+                "outcome": outcome,
+            }))?
+        ),
+        CliOutputFormat::Text => {
+            println!("run_id: {}", meta.run_id);
+            println!("session: {}", meta.session_path.display());
+            println!("goal: {}", meta.goal);
+            println!("phase: {:?}", state.phase);
+            if let Some(d) = &state.detail {
+                println!("detail: {d}");
+            }
+            if let Some(o) = &outcome {
+                println!("outcome_ok: {}", o.ok);
+                if let Some(s) = &o.summary {
+                    println!("summary: {s}");
+                }
+                for line in &o.checklist {
+                    println!(
+                        "  checklist {}: ok={} code={:?}",
+                        line.name, line.ok, line.code
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_goal_continue(
+    run_dir: &Path,
+    model: String,
+    output_format: CliOutputFormat,
+    allowed_tools: Option<AllowedToolSet>,
+    permission_mode: PermissionMode,
+    compact: bool,
+    base_commit: Option<&str>,
+    reasoning_effort: Option<&str>,
+    allow_broad_cwd: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    enforce_broad_cwd_policy(allow_broad_cwd, output_format)?;
+    run_stale_base_preflight(base_commit);
+    let meta =
+        goal_run::read_meta(run_dir).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    let state =
+        goal_run::read_state(run_dir).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    if state.phase != goal_run::GoalRunPhase::PendingIntent {
+        return Err(format!(
+            "goal continue: run is not waiting for intent approval (phase={:?})",
+            state.phase
+        )
+        .into());
+    }
+    let snap = meta
+        .intent_os
+        .as_ref()
+        .ok_or_else(|| -> Box<dyn std::error::Error> {
+            "goal continue: meta.json is missing intent_os snapshot".into()
+        })?;
+    goal_run::assert_run_dir_under_runs_root(
+        run_dir,
+        &goal_run::runs_root_for_session_file(&meta.session_path),
+    )
+    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    goal_run::write_approval_marker(run_dir)
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    let intent_cfg = intent_os_approved_from_snapshot(snap);
+    let session_ref = meta.session_path.display().to_string();
+    let mut cli = LiveCli::from_session_reference(
+        &session_ref,
+        model,
+        allowed_tools,
+        permission_mode,
+        Some(intent_cfg),
+        reasoning_effort.map(str::to_string),
+    )?;
+    let ws = {
+        let s = Session::load_from_path(&meta.session_path)?;
+        match s.workspace_root() {
+            Some(p) => p.to_path_buf(),
+            None => env::current_dir()?,
+        }
+    };
+    let checklist = goal_run::load_goal_run_checklist(&ws)
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    goal_run::write_state(
+        run_dir,
+        &goal_run::GoalRunState {
+            phase: goal_run::GoalRunPhase::Running,
+            detail: None,
+        },
+    )
+    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    cli.run_turn_with_output(&meta.goal, output_format, compact)?;
+    let checklist_out = match &checklist {
+        None => Vec::new(),
+        Some(v) if v.is_empty() => Vec::new(),
+        Some(items) => goal_run::run_checklist(&ws, items)
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?,
+    };
+    goal_run_finalize_success(run_dir, &meta.session_path, &checklist_out)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn run_goal_run(
+    session_reference: &str,
+    goal: &str,
+    model: String,
+    output_format: CliOutputFormat,
+    allowed_tools: Option<AllowedToolSet>,
+    permission_mode: PermissionMode,
+    compact: bool,
+    base_commit: Option<&str>,
+    reasoning_effort: Option<&str>,
+    allow_broad_cwd: bool,
+    intent_os: Option<IntentOsTurnConfig>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    enforce_broad_cwd_policy(allow_broad_cwd, output_format)?;
+    run_stale_base_preflight(base_commit);
+    let (handle, mut session) = load_session_reference(session_reference)?;
+    let ws = match session.workspace_root() {
+        Some(p) => p.to_path_buf(),
+        None => env::current_dir()?,
+    };
+    let checklist = goal_run::load_goal_run_checklist(&ws)
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    let run_id = goal_run::new_run_id();
+    let run_dir = goal_run::run_dir_for_id(&handle.path, &run_id);
+    fs::create_dir_all(&run_dir)?;
+    let now_ms = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0_u128, |d| d.as_millis()),
+    )
+    .unwrap_or(u64::MAX);
+    let intent_snap = intent_os
+        .as_ref()
+        .map(|c| goal_run::GoalRunIntentOsSnapshot {
+            risk_tier: c.risk_tier,
+            intent_id: c.intent_id.clone(),
+            infer_risk_from_goal: c.infer_risk_from_goal,
+        });
+    let meta = goal_run::GoalRunMeta {
+        schema_version: 1,
+        run_id: run_id.clone(),
+        session_path: handle.path.clone(),
+        goal: goal.to_string(),
+        created_at_ms: now_ms,
+        intent_os: intent_snap,
+    };
+    goal_run::write_meta(&run_dir, &meta)
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    goal_run::write_state(
+        &run_dir,
+        &goal_run::GoalRunState {
+            phase: goal_run::GoalRunPhase::Running,
+            detail: None,
+        },
+    )
+    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+
+    session.goal_text = Some(goal.to_string());
+    session.goal_updated_at_ms = Some(now_ms);
+    session.active_run_id = Some(run_id.clone());
+    session.save_to_path(&handle.path)?;
+
+    let mut cli = LiveCli::from_session_reference(
+        session_reference,
+        model,
+        allowed_tools,
+        permission_mode,
+        intent_os,
+        reasoning_effort.map(str::to_string),
+    )?;
+    match cli.run_turn_with_output(goal, output_format, compact) {
+        Ok(()) => {}
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains("intent_os: human approval required") {
+                goal_run::write_state(
+                    &run_dir,
+                    &goal_run::GoalRunState {
+                        phase: goal_run::GoalRunPhase::PendingIntent,
+                        detail: Some(msg.clone()),
+                    },
+                )
+                .map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
+                goal_run::write_outcome(
+                    &run_dir,
+                    &goal_run::GoalRunOutcome {
+                        ok: false,
+                        summary: Some("intent_approval_required".to_string()),
+                        checklist: vec![],
+                    },
+                )
+                .map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
+            } else {
+                goal_run::write_state(
+                    &run_dir,
+                    &goal_run::GoalRunState {
+                        phase: goal_run::GoalRunPhase::Failed,
+                        detail: Some(msg.clone()),
+                    },
+                )
+                .map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
+                goal_run::write_outcome(
+                    &run_dir,
+                    &goal_run::GoalRunOutcome {
+                        ok: false,
+                        summary: Some("model_turn_failed".to_string()),
+                        checklist: vec![],
+                    },
+                )
+                .map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
+                clear_session_active_run(&handle.path)?;
+            }
+            return Err(e);
+        }
+    }
+
+    let checklist_out = match &checklist {
+        None => Vec::new(),
+        Some(v) if v.is_empty() => Vec::new(),
+        Some(items) => match goal_run::run_checklist(&ws, items) {
+            Ok(v) => v,
+            Err(e) => {
+                goal_run::write_state(
+                    &run_dir,
+                    &goal_run::GoalRunState {
+                        phase: goal_run::GoalRunPhase::Failed,
+                        detail: Some(e.clone()),
+                    },
+                )
+                .map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
+                goal_run::write_outcome(
+                    &run_dir,
+                    &goal_run::GoalRunOutcome {
+                        ok: false,
+                        summary: Some(format!("checklist: {e}")),
+                        checklist: vec![],
+                    },
+                )
+                .map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
+                clear_session_active_run(&handle.path)?;
+                return Err(e.into());
+            }
+        },
+    };
+    goal_run_finalize_success(&run_dir, &handle.path, &checklist_out)?;
     Ok(())
 }
 
@@ -333,6 +1236,7 @@ enum CliAction {
         base_commit: Option<String>,
         reasoning_effort: Option<String>,
         allow_broad_cwd: bool,
+        intent_os: Option<IntentOsTurnConfig>,
     },
     Doctor {
         output_format: CliOutputFormat,
@@ -355,10 +1259,94 @@ enum CliAction {
         base_commit: Option<String>,
         reasoning_effort: Option<String>,
         allow_broad_cwd: bool,
+        intent_os: Option<IntentOsTurnConfig>,
     },
     HelpTopic(LocalHelpTopic),
     // prompt-mode formatting is only supported for non-interactive runs
     Help {
+        output_format: CliOutputFormat,
+    },
+    HubMatch {
+        query: Option<String>,
+    },
+    HubVote {
+        draft_id: i64,
+        up: bool,
+    },
+    HubApplyProtocol {
+        protocol_id: i64,
+    },
+    HubSync,
+    HubProtocolList,
+    TaskNew {
+        intent: String,
+    },
+    TaskList,
+    TaskConfirm {
+        session_id: i64,
+    },
+    TaskUpdate {
+        task_id: i64,
+        status: String,
+        note: Option<String>,
+    },
+    TaskPropose {
+        intent: String,
+    },
+    TaskFeasibility {
+        path: String,
+    },
+    ClarifyAsk {
+        intent: String,
+    },
+    ClarifyFinalize {
+        clarify_session_id: i64,
+        answers_json: String,
+    },
+    TermExplain {
+        term: String,
+    },
+    TermConfirm {
+        glossary_id: i64,
+    },
+    IntentOsRun {
+        goal: String,
+        intent_id: Option<String>,
+        risk_tier: IntentRiskTier,
+        model: String,
+        output_format: CliOutputFormat,
+    },
+    IntentOsRollback {
+        journal: ActionJournalEntry,
+        execute: bool,
+        output_format: CliOutputFormat,
+    },
+    GoalRun {
+        session_reference: String,
+        goal: String,
+        model: String,
+        output_format: CliOutputFormat,
+        allowed_tools: Option<AllowedToolSet>,
+        permission_mode: PermissionMode,
+        compact: bool,
+        base_commit: Option<String>,
+        reasoning_effort: Option<String>,
+        allow_broad_cwd: bool,
+        intent_os: Option<IntentOsTurnConfig>,
+    },
+    GoalContinue {
+        run_dir: PathBuf,
+        model: String,
+        output_format: CliOutputFormat,
+        allowed_tools: Option<AllowedToolSet>,
+        permission_mode: PermissionMode,
+        compact: bool,
+        base_commit: Option<String>,
+        reasoning_effort: Option<String>,
+        allow_broad_cwd: bool,
+    },
+    GoalStatus {
+        run_dir: PathBuf,
         output_format: CliOutputFormat,
     },
 }
@@ -400,6 +1388,10 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
     let mut base_commit: Option<String> = None;
     let mut reasoning_effort: Option<String> = None;
     let mut allow_broad_cwd = false;
+    let mut intent_os_enabled = false;
+    let mut intent_os_risk_tier: Option<IntentRiskTier> = None;
+    let mut intent_os_intent_id: Option<String> = None;
+    let mut intent_os_approve = false;
     let mut rest: Vec<String> = Vec::new();
     let mut index = 0;
 
@@ -424,7 +1416,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                     ) =>
             {
                 // `--help` following a subcommand that would otherwise forward
-                // the arg to the API (e.g. `claw prompt --help`) should show
+                // the arg to the API (e.g. `cuican prompt --help`) should show
                 // top-level help instead. Subcommands that consume their own
                 // args (agents, mcp, plugins, skills) and local help-topic
                 // subcommands (status, sandbox, doctor) must NOT be intercepted
@@ -514,12 +1506,54 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 allow_broad_cwd = true;
                 index += 1;
             }
+            "--intent-os" => {
+                intent_os_enabled = true;
+                index += 1;
+            }
+            "--intent-os-risk-tier" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "missing value for --intent-os-risk-tier".to_string())?;
+                intent_os_risk_tier = Some(parse_intent_risk_tier(value)?);
+                intent_os_enabled = true;
+                index += 2;
+            }
+            flag if flag.starts_with("--intent-os-risk-tier=") => {
+                intent_os_risk_tier = Some(parse_intent_risk_tier(
+                    flag.strip_prefix("--intent-os-risk-tier=").unwrap_or(""),
+                )?);
+                intent_os_enabled = true;
+                index += 1;
+            }
+            "--intent-os-intent-id" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "missing value for --intent-os-intent-id".to_string())?;
+                intent_os_intent_id = Some(value.clone());
+                index += 2;
+            }
+            flag if flag.starts_with("--intent-os-intent-id=") => {
+                let rest_flag = flag
+                    .strip_prefix("--intent-os-intent-id=")
+                    .unwrap_or("")
+                    .to_string();
+                if rest_flag.is_empty() {
+                    return Err("empty value for --intent-os-intent-id=".to_string());
+                }
+                intent_os_intent_id = Some(rest_flag);
+                index += 1;
+            }
+            "--intent-os-approve" => {
+                intent_os_approve = true;
+                index += 1;
+            }
             "-p" => {
-                // Claw Code compat: -p "prompt" = one-shot prompt
+                // CuicanAI compat: -p "prompt" = one-shot prompt
                 let prompt = args[index + 1..].join(" ");
                 if prompt.trim().is_empty() {
                     return Err("-p requires a prompt string".to_string());
                 }
+                let infer_os = intent_os_enabled && intent_os_risk_tier.is_none();
                 return Ok(CliAction::Prompt {
                     prompt,
                     model: resolve_model_alias_with_config(&model),
@@ -531,10 +1565,17 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                     base_commit: base_commit.clone(),
                     reasoning_effort: reasoning_effort.clone(),
                     allow_broad_cwd,
+                    intent_os: build_cli_intent_os_turn(
+                        intent_os_enabled,
+                        intent_os_risk_tier,
+                        intent_os_intent_id.clone(),
+                        intent_os_approve,
+                        infer_os,
+                    ),
                 });
             }
             "--print" => {
-                // Claw Code compat: --print makes output non-interactive
+                // CuicanAI compat: --print makes output non-interactive
                 output_format = CliOutputFormat::Text;
                 index += 1;
             }
@@ -581,6 +1622,14 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
     }
 
     let allowed_tools = normalize_allowed_tools(&allowed_tool_values)?;
+    let infer_risk_from_goal = intent_os_enabled && intent_os_risk_tier.is_none();
+    let intent_os_turn = build_cli_intent_os_turn(
+        intent_os_enabled,
+        intent_os_risk_tier,
+        intent_os_intent_id,
+        intent_os_approve,
+        infer_risk_from_goal,
+    );
 
     if rest.is_empty() {
         let permission_mode = permission_mode_override.unwrap_or_else(default_permission_mode);
@@ -588,7 +1637,10 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
         // command line, read stdin as the prompt and dispatch as a one-shot Prompt
         // rather than starting the interactive REPL (which would consume the pipe and
         // print the startup banner, then exit without sending anything to the API).
-        if !std::io::stdin().is_terminal() {
+        //
+        // Skip this path under `cfg(test)`: the test harness often presents a non-TTY
+        // stdin that never reaches EOF, so `read_to_string` would block the suite.
+        if !cfg!(test) && !std::io::stdin().is_terminal() {
             let mut buf = String::new();
             let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf);
             let piped = buf.trim().to_string();
@@ -603,6 +1655,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                     base_commit,
                     reasoning_effort,
                     allow_broad_cwd,
+                    intent_os: intent_os_turn.clone(),
                 });
             }
         }
@@ -613,6 +1666,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             base_commit,
             reasoning_effort: reasoning_effort.clone(),
             allow_broad_cwd,
+            intent_os: intent_os_turn.clone(),
         });
     }
     if rest.first().map(String::as_str) == Some("--resume") {
@@ -630,6 +1684,23 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
     let permission_mode = permission_mode_override.unwrap_or_else(default_permission_mode);
 
     match rest[0].as_str() {
+        "intent-os" => parse_intent_os_args(
+            &rest[1..],
+            &resolve_model_alias_with_config(&model),
+            output_format,
+        ),
+        "goal" => parse_goal_args(
+            &rest[1..],
+            resolve_model_alias_with_config(&model),
+            output_format,
+            allowed_tools,
+            permission_mode,
+            compact,
+            base_commit,
+            reasoning_effort,
+            allow_broad_cwd,
+            intent_os_turn,
+        ),
         "dump-manifests" => parse_dump_manifests_args(&rest[1..], output_format),
         "bootstrap-plan" => Ok(CliAction::BootstrapPlan { output_format }),
         "agents" => Ok(CliAction::Agents {
@@ -653,6 +1724,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                     base_commit,
                     reasoning_effort: reasoning_effort.clone(),
                     allow_broad_cwd,
+                    intent_os: intent_os_turn.clone(),
                 }),
                 SkillSlashDispatch::Local => Ok(CliAction::Skills {
                     args,
@@ -679,6 +1751,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 base_commit: base_commit.clone(),
                 reasoning_effort: reasoning_effort.clone(),
                 allow_broad_cwd,
+                intent_os: intent_os_turn.clone(),
             })
         }
         other if other.starts_with('/') => parse_direct_slash_cli_action(
@@ -691,6 +1764,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             base_commit,
             reasoning_effort,
             allow_broad_cwd,
+            intent_os_turn.clone(),
         ),
         _other => Ok(CliAction::Prompt {
             prompt: rest.join(" "),
@@ -702,6 +1776,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             base_commit,
             reasoning_effort: reasoning_effort.clone(),
             allow_broad_cwd,
+            intent_os: intent_os_turn.clone(),
         }),
     }
 }
@@ -761,6 +1836,7 @@ fn bare_slash_command_guidance(command_name: &str) -> Option<String> {
             | "init"
             | "prompt"
             | "export"
+            | "intent-os"
     ) {
         return None;
     }
@@ -769,11 +1845,11 @@ fn bare_slash_command_guidance(command_name: &str) -> Option<String> {
         .find(|spec| spec.name == command_name)?;
     let guidance = if slash_command.resume_supported {
         format!(
-            "`claw {command_name}` is a slash command. Use `claw --resume SESSION.jsonl /{command_name}` or start `claw` and run `/{command_name}`."
+            "`cuican {command_name}` is a slash command. Use `cuican --resume SESSION.jsonl /{command_name}` or start `cuican` and run `/{command_name}`."
         )
     } else {
         format!(
-            "`claw {command_name}` is a slash command. Start `claw` and run `/{command_name}` inside the REPL."
+            "`cuican {command_name}` is a slash command. Start `cuican` and run `/{command_name}` inside the REPL."
         )
     };
     Some(guidance)
@@ -781,7 +1857,7 @@ fn bare_slash_command_guidance(command_name: &str) -> Option<String> {
 
 fn removed_auth_surface_error(command_name: &str) -> String {
     format!(
-        "`claw {command_name}` has been removed. Set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN instead."
+        "`cuican {command_name}` has been removed. Set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN instead."
     )
 }
 
@@ -818,6 +1894,7 @@ fn parse_direct_slash_cli_action(
     base_commit: Option<String>,
     reasoning_effort: Option<String>,
     allow_broad_cwd: bool,
+    intent_os: Option<IntentOsTurnConfig>,
 ) -> Result<CliAction, String> {
     let raw = rest.join(" ");
     match SlashCommand::parse(&raw) {
@@ -847,6 +1924,7 @@ fn parse_direct_slash_cli_action(
                     base_commit,
                     reasoning_effort: reasoning_effort.clone(),
                     allow_broad_cwd,
+                    intent_os: intent_os.clone(),
                 }),
                 SkillSlashDispatch::Local => Ok(CliAction::Skills {
                     args,
@@ -854,11 +1932,46 @@ fn parse_direct_slash_cli_action(
                 }),
             }
         }
+        Ok(Some(SlashCommand::HubMatch { query })) => Ok(CliAction::HubMatch { query }),
+        Ok(Some(SlashCommand::HubVote { draft_id, up })) => Ok(CliAction::HubVote { draft_id, up }),
+        Ok(Some(SlashCommand::HubApplyProtocol { protocol_id })) => {
+            Ok(CliAction::HubApplyProtocol { protocol_id })
+        }
+        Ok(Some(SlashCommand::HubSync)) => Ok(CliAction::HubSync),
+        Ok(Some(SlashCommand::HubProtocolList)) => Ok(CliAction::HubProtocolList),
+        Ok(Some(SlashCommand::TaskNew { intent })) => Ok(CliAction::TaskNew { intent }),
+        Ok(Some(SlashCommand::TaskList)) => Ok(CliAction::TaskList),
+        Ok(Some(SlashCommand::TaskConfirm { session_id })) => {
+            Ok(CliAction::TaskConfirm { session_id })
+        }
+        Ok(Some(SlashCommand::TaskUpdate {
+            task_id,
+            status,
+            note,
+        })) => Ok(CliAction::TaskUpdate {
+            task_id,
+            status,
+            note,
+        }),
+        Ok(Some(SlashCommand::TaskPropose { intent })) => Ok(CliAction::TaskPropose { intent }),
+        Ok(Some(SlashCommand::TaskFeasibility { path })) => Ok(CliAction::TaskFeasibility { path }),
+        Ok(Some(SlashCommand::ClarifyAsk { intent })) => Ok(CliAction::ClarifyAsk { intent }),
+        Ok(Some(SlashCommand::ClarifyFinalize {
+            clarify_session_id,
+            answers_json,
+        })) => Ok(CliAction::ClarifyFinalize {
+            clarify_session_id,
+            answers_json,
+        }),
+        Ok(Some(SlashCommand::TermExplain { term })) => Ok(CliAction::TermExplain { term }),
+        Ok(Some(SlashCommand::TermConfirm { glossary_id })) => {
+            Ok(CliAction::TermConfirm { glossary_id })
+        }
         Ok(Some(SlashCommand::Unknown(name))) => Err(format_unknown_direct_slash_command(&name)),
         Ok(Some(command)) => Err({
             let _ = command;
             format!(
-                "slash command {command_name} is interactive-only. Start `claw` and run it there, or use `claw --resume SESSION.jsonl {command_name}` / `claw --resume {latest} {command_name}` when the command is marked [resume] in /help.",
+                "slash command {command_name} is interactive-only. Start `cuican` and run it there, or use `cuican --resume SESSION.jsonl {command_name}` / `cuican --resume {latest} {command_name}` when the command is marked [resume] in /help.",
                 command_name = rest[0],
                 latest = LATEST_SESSION_REFERENCE,
             )
@@ -875,7 +1988,7 @@ fn format_unknown_option(option: &str) -> String {
         message.push_str(suggestion);
         message.push('?');
     }
-    message.push_str("\nRun `claw --help` for usage.");
+    message.push_str("\nRun `cuican --help` for usage.");
     message
 }
 
@@ -890,7 +2003,7 @@ fn format_unknown_direct_slash_command(name: &str) -> String {
         message.push('\n');
         message.push_str(note);
     }
-    message.push_str("\nRun `claw --help` for CLI usage, or start `claw` and use /help.");
+    message.push_str("\nRun `cuican --help` for CLI usage, or start `cuican` and use /help.");
     message
 }
 
@@ -912,12 +2025,12 @@ fn format_unknown_slash_command(name: &str) -> String {
 fn omc_compatibility_note_for_unknown_slash_command(name: &str) -> Option<&'static str> {
     name.starts_with("oh-my-claudecode:")
         .then_some(
-            "Compatibility note: `/oh-my-claudecode:*` is a Claude Code/OMC plugin command. `claw` does not yet load plugin slash commands, Claude statusline stdin, or OMC session hooks.",
+            "Compatibility note: `/oh-my-claudecode:*` is a Claude Code/OMC plugin command. `cuican` does not yet load plugin slash commands, Claude statusline stdin, or OMC session hooks.",
         )
 }
 
 fn render_suggestion_line(label: &str, suggestions: &[String]) -> Option<String> {
-    (!suggestions.is_empty()).then(|| format!("  {label:<16} {}", suggestions.join(", "),))
+    (!suggestions.is_empty()).then(|| format!("  {label:<16} {}", suggestions.join(", ")))
 }
 
 fn suggest_slash_commands(input: &str) -> Vec<String> {
@@ -1103,15 +2216,19 @@ fn resolve_repl_model(cli_model: String) -> String {
     if cli_model != DEFAULT_MODEL {
         return cli_model;
     }
-    if let Some(env_model) = env::var("ANTHROPIC_MODEL")
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-    {
-        return resolve_model_alias_with_config(&env_model);
+    if let Some(cfg) = load_config_if_exists() {
+        if !cfg.model.trim().is_empty() {
+            return resolve_model_alias_with_config(&cfg.model);
+        }
     }
     if let Some(config_model) = config_model_for_current_dir() {
         return resolve_model_alias_with_config(&config_model);
+    }
+    if let Ok(anthropic_model) = env::var("ANTHROPIC_MODEL") {
+        let trimmed = anthropic_model.trim();
+        if !trimmed.is_empty() {
+            return resolve_model_alias_with_config(trimmed);
+        }
     }
     cli_model
 }
@@ -1484,8 +2601,36 @@ fn render_doctor_report() -> Result<DoctorReport, Box<dyn std::error::Error>> {
             check_workspace_health(&context),
             check_sandbox_health(&context.sandbox_status),
             check_system_health(&cwd, config.as_ref().ok()),
+            check_memory_architecture_health(),
         ],
     })
+}
+
+fn check_memory_architecture_health() -> DiagnosticCheck {
+    let probe = memory::doctor_memory_probe();
+    let onnx_set = std::env::var_os("CLAW_MINILM_ONNX").is_some();
+    let tok_set = std::env::var_os("CLAW_MINILM_TOKENIZER").is_some();
+    let level = if onnx_set && tok_set {
+        DiagnosticLevel::Ok
+    } else {
+        DiagnosticLevel::Warn
+    };
+    let summary = if onnx_set && tok_set {
+        "dual-track memory crate linked; MiniLM ONNX + tokenizer env vars are set"
+    } else {
+        "dual-track memory crate linked; set CLAW_MINILM_ONNX + CLAW_MINILM_TOKENIZER for embeddings"
+    };
+    DiagnosticCheck::new("Memory (dual-track)", level, summary).with_details(vec![
+        format!("exact store path: {}", probe.exact_memory_path.display()),
+        format!("exact store exists: {}", probe.exact_memory_file_exists),
+        format!("learning LanceDB URI: {}", probe.learning_db_uri),
+        format!(
+            "learning store dir exists: {}",
+            probe.learning_db_dir_exists
+        ),
+        probe.onnx_model_hint,
+        probe.tokenizer_hint,
+    ])
 }
 
 fn run_doctor(output_format: CliOutputFormat) -> Result<(), Box<dyn std::error::Error>> {
@@ -1508,7 +2653,7 @@ fn run_doctor(output_format: CliOutputFormat) -> Result<(), Box<dyn std::error::
 ///
 /// Tool descriptors come from [`tools::mvp_tool_specs`] and calls are
 /// dispatched through [`tools::execute_tool`], so this server exposes exactly
-/// Read `.claw/worker-state.json` from the current working directory and print it.
+/// Read `.config/cuicanai/worker-state.json` from the current working directory and print it.
 /// This is the file-based worker observability surface: `push_event()` in `worker_boot.rs`
 /// atomically writes state transitions here so external observers (clawhip, orchestrators)
 /// can poll current `WorkerStatus` without needing an HTTP route on the opencode binary.
@@ -1619,7 +2764,7 @@ fn check_auth_health() -> DiagnosticCheck {
                     token_set.scopes.join(",")
                 }
             ),
-            "Suggested action  set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN; `claw login` is removed"
+            "Suggested action  set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN; `cuican login` is removed"
                 .to_string(),
         ])
         .with_data(Map::from_iter([
@@ -1781,7 +2926,7 @@ fn check_install_source_health() -> DiagnosticCheck {
         "Recommended path  build from this repo or use the upstream binary documented in README.md"
             .to_string(),
         format!(
-            "Deprecated crate  `{DEPRECATED_INSTALL_COMMAND}` installs a deprecated stub and does not provide the `claw` binary"
+            "Deprecated crate  `{DEPRECATED_INSTALL_COMMAND}` installs a deprecated stub and does not provide the `cuican` binary"
         )
             .to_string(),
     ])
@@ -1995,7 +3140,7 @@ fn dump_manifests(
 }
 
 const DUMP_MANIFESTS_OVERRIDE_HINT: &str =
-    "Hint: set CLAUDE_CODE_UPSTREAM=/path/to/upstream or pass `claw dump-manifests --manifests-dir /path/to/upstream`.";
+    "Hint: set CLAUDE_CODE_UPSTREAM=/path/to/upstream or pass `cuican dump-manifests --manifests-dir /path/to/upstream`.";
 
 // Internal function for testing that accepts a workspace directory path.
 fn dump_manifests_at_path(
@@ -2475,7 +3620,7 @@ fn render_resume_usage() -> String {
     format!(
         "Resume
   Usage            /resume <session-path|session-id|{LATEST_SESSION_REFERENCE}>
-  Auto-save        .claw/sessions/<session-id>.{PRIMARY_SESSION_EXTENSION}
+  Auto-save        .config/cuicanai/sessions/<session-id>.{PRIMARY_SESSION_EXTENSION}
   Tip              use /session list to inspect saved sessions"
     )
 }
@@ -2673,7 +3818,7 @@ fn run_resume_command(
             Ok(ResumeCommandOutcome {
                 session: cleared,
                 message: Some(format!(
-                    "Session cleared\n  Mode             resumed session reset\n  Previous session {previous_session_id}\n  Backup           {}\n  Resume previous  claw --resume {}\n  New session      {new_session_id}\n  Session file     {}",
+                    "Session cleared\n  Mode             resumed session reset\n  Previous session {previous_session_id}\n  Backup           {}\n  Resume previous  cuican --resume {}\n  New session      {new_session_id}\n  Session file     {}",
                     backup_path.display(),
                     backup_path.display(),
                     session_path.display()
@@ -2828,7 +3973,7 @@ fn run_resume_command(
         SlashCommand::Skills { args } => {
             if let SkillSlashDispatch::Invoke(_) = classify_skills_slash_command(args.as_deref()) {
                 return Err(
-                    "resumed /skills invocations are interactive-only; start `claw` and run `/skills <skill>` in the REPL".into(),
+                    "resumed /skills invocations are interactive-only; start `cuican` and run `/skills <skill>` in the REPL".into(),
                 );
             }
             let cwd = env::current_dir()?;
@@ -2844,6 +3989,133 @@ fn run_resume_command(
                 session: session.clone(),
                 message: Some(report.render()),
                 json: Some(report.json_value()),
+            })
+        }
+        SlashCommand::HubMatch { query } => {
+            hub::run_hub_match(query.as_deref())?;
+            Ok(ResumeCommandOutcome {
+                session: session.clone(),
+                message: None,
+                json: None,
+            })
+        }
+        SlashCommand::HubVote { draft_id, up } => {
+            task_hub::run_hub_vote(*draft_id, *up)?;
+            Ok(ResumeCommandOutcome {
+                session: session.clone(),
+                message: None,
+                json: None,
+            })
+        }
+        SlashCommand::HubApplyProtocol { protocol_id } => {
+            task_hub::run_hub_apply(*protocol_id)?;
+            Ok(ResumeCommandOutcome {
+                session: session.clone(),
+                message: None,
+                json: None,
+            })
+        }
+        SlashCommand::HubSync => {
+            task_hub::run_hub_sync()?;
+            Ok(ResumeCommandOutcome {
+                session: session.clone(),
+                message: None,
+                json: None,
+            })
+        }
+        SlashCommand::HubProtocolList => {
+            task_hub::run_hub_protocol_list()?;
+            Ok(ResumeCommandOutcome {
+                session: session.clone(),
+                message: None,
+                json: None,
+            })
+        }
+        SlashCommand::TaskNew { intent } => {
+            task_hub::run_task_new(intent)?;
+            Ok(ResumeCommandOutcome {
+                session: session.clone(),
+                message: None,
+                json: None,
+            })
+        }
+        SlashCommand::TaskList => {
+            task_hub::run_task_list()?;
+            Ok(ResumeCommandOutcome {
+                session: session.clone(),
+                message: None,
+                json: None,
+            })
+        }
+        SlashCommand::TaskConfirm { session_id } => {
+            task_hub::run_task_confirm(*session_id)?;
+            Ok(ResumeCommandOutcome {
+                session: session.clone(),
+                message: None,
+                json: None,
+            })
+        }
+        SlashCommand::TaskUpdate {
+            task_id,
+            status,
+            note,
+        } => {
+            task_hub::run_task_update(*task_id, status, note.as_deref())?;
+            Ok(ResumeCommandOutcome {
+                session: session.clone(),
+                message: None,
+                json: None,
+            })
+        }
+        SlashCommand::TaskPropose { intent } => {
+            task_hub::run_task_propose(intent)?;
+            Ok(ResumeCommandOutcome {
+                session: session.clone(),
+                message: None,
+                json: None,
+            })
+        }
+        SlashCommand::TaskFeasibility { path } => {
+            task_hub::run_task_feasibility(path)?;
+            Ok(ResumeCommandOutcome {
+                session: session.clone(),
+                message: None,
+                json: None,
+            })
+        }
+        SlashCommand::ClarifyAsk { intent } => {
+            task_hub::run_clarify_ask(intent)?;
+            Ok(ResumeCommandOutcome {
+                session: session.clone(),
+                message: None,
+                json: None,
+            })
+        }
+        SlashCommand::ClarifyFinalize {
+            clarify_session_id,
+            answers_json,
+        } => {
+            task_hub::run_clarify_finalize(*clarify_session_id, answers_json)?;
+            Ok(ResumeCommandOutcome {
+                session: session.clone(),
+                message: None,
+                json: None,
+            })
+        }
+        SlashCommand::TermExplain { term } => {
+            task_hub::run_term_explain(term)?;
+            Ok(ResumeCommandOutcome {
+                session: session.clone(),
+                message: None,
+                json: None,
+            })
+        }
+        SlashCommand::TermConfirm { glossary_id } => {
+            task_hub::run_term_confirm(*glossary_id)?;
+            Ok(ResumeCommandOutcome {
+                session: session.clone(),
+                message: None,
+                json: None,
             })
         }
         SlashCommand::Stats => {
@@ -2989,7 +4261,7 @@ fn enforce_broad_cwd_policy(
     if is_interactive {
         // Interactive mode: print warning and ask for confirmation
         eprintln!(
-            "Warning: claw is running from a very broad directory ({}).\n\
+            "Warning: cuican is running from a very broad directory ({}).\n\
              The agent can read and search everything under this path.\n\
              Consider running from inside your project: cd /path/to/project && claw",
             cwd.display()
@@ -3008,7 +4280,7 @@ fn enforce_broad_cwd_policy(
     } else {
         // Non-interactive mode: exit with error (JSON or text)
         let message = format!(
-            "claw is running from a very broad directory ({}). \
+            "cuican is running from a very broad directory ({}). \
              The agent can read and search everything under this path. \
              Use --allow-broad-cwd to proceed anyway, \
              or run from inside your project: cd /path/to/project && claw",
@@ -3051,11 +4323,18 @@ fn run_repl(
     base_commit: Option<String>,
     reasoning_effort: Option<String>,
     allow_broad_cwd: bool,
+    intent_os: Option<IntentOsTurnConfig>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     enforce_broad_cwd_policy(allow_broad_cwd, CliOutputFormat::Text)?;
     run_stale_base_preflight(base_commit.as_deref());
     let resolved_model = resolve_repl_model(model);
-    let mut cli = LiveCli::new(resolved_model, true, allowed_tools, permission_mode)?;
+    let mut cli = LiveCli::new(
+        resolved_model,
+        true,
+        allowed_tools,
+        permission_mode,
+        intent_os,
+    )?;
     cli.set_reasoning_effort(reasoning_effort);
     let mut editor =
         input::LineEditor::new("> ", cli.repl_completion_candidates().unwrap_or_default());
@@ -3068,6 +4347,12 @@ fn run_repl(
             input::ReadOutcome::Submit(input) => {
                 let trimmed = input.trim().to_string();
                 if trimmed.is_empty() {
+                    continue;
+                }
+                if let Some(msg) = cli.try_handle_memory_slash_line(&trimmed)? {
+                    if !msg.is_empty() {
+                        println!("{msg}");
+                    }
                     continue;
                 }
                 if matches!(trimmed.as_str(), "/exit" | "/quit") {
@@ -3137,6 +4422,10 @@ struct LiveCli {
     runtime: BuiltRuntime,
     session: SessionHandle,
     prompt_history: Vec<PromptHistoryEntry>,
+    /// Dual-track memory (exact + learning + dream); disabled if init fails.
+    memory: Option<MemoryBundle>,
+    /// Intent OS policy gate before each provider-bound turn.
+    intent_os: Option<IntentOsTurnConfig>,
 }
 
 #[derive(Debug, Clone)]
@@ -3622,6 +4911,7 @@ impl LiveCli {
         enable_tools: bool,
         allowed_tools: Option<AllowedToolSet>,
         permission_mode: PermissionMode,
+        intent_os: Option<IntentOsTurnConfig>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let system_prompt = build_system_prompt()?;
         let session_state = new_cli_session()?;
@@ -3637,6 +4927,13 @@ impl LiveCli {
             permission_mode,
             None,
         )?;
+        let memory = match MemoryBundle::try_init() {
+            Ok(bundle) => Some(bundle),
+            Err(err) => {
+                eprintln!("Dual-track memory disabled: {err}");
+                None
+            }
+        };
         let cli = Self {
             model,
             allowed_tools,
@@ -3645,8 +4942,56 @@ impl LiveCli {
             runtime,
             session,
             prompt_history: Vec::new(),
+            memory,
+            intent_os,
         };
         cli.persist_session()?;
+        Ok(cli)
+    }
+
+    fn from_session_reference(
+        session_reference: &str,
+        model: String,
+        allowed_tools: Option<AllowedToolSet>,
+        permission_mode: PermissionMode,
+        intent_os: Option<IntentOsTurnConfig>,
+        reasoning_effort: Option<String>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let (handle, session) = load_session_reference(session_reference)?;
+        let system_prompt = build_system_prompt()?;
+        let runtime = build_runtime(
+            session.with_persistence_path(handle.path.clone()),
+            &handle.id,
+            model.clone(),
+            system_prompt.clone(),
+            true,
+            true,
+            allowed_tools.clone(),
+            permission_mode,
+            None,
+        )?;
+        let memory = match MemoryBundle::try_init() {
+            Ok(bundle) => Some(bundle),
+            Err(err) => {
+                eprintln!("Dual-track memory disabled: {err}");
+                None
+            }
+        };
+        let mut cli = Self {
+            model,
+            allowed_tools,
+            permission_mode,
+            system_prompt,
+            runtime,
+            session: SessionHandle {
+                id: handle.id,
+                path: handle.path,
+            },
+            prompt_history: Vec::new(),
+            memory,
+            intent_os,
+        };
+        cli.set_reasoning_effort(reasoning_effort);
         Ok(cli)
     }
 
@@ -3675,13 +5020,13 @@ impl LiveCli {
             |path| path.display().to_string(),
         );
         format!(
-            "\x1b[38;5;196m\
- ██████╗██╗      █████╗ ██╗    ██╗\n\
-██╔════╝██║     ██╔══██╗██║    ██║\n\
-██║     ██║     ███████║██║ █╗ ██║\n\
-██║     ██║     ██╔══██║██║███╗██║\n\
-╚██████╗███████╗██║  ██║╚███╔███╔╝\n\
- ╚═════╝╚══════╝╚═╝  ╚═╝ ╚══╝╚══╝\x1b[0m \x1b[38;5;208mCode\x1b[0m 🦞\n\n\
+            "\x1b[38;5;45m\
+ ██████╗██╗   ██╗██╗ ██████╗ █████╗ ███╗   ██╗\n\
+██╔════╝██║   ██║██║██╔════╝██╔══██╗████╗  ██║\n\
+██║     ██║   ██║██║██║     ███████║██╔██╗ ██║\n\
+██║     ██║   ██║██║██║     ██╔══██║██║╚██╗██║\n\
+╚██████╗╚██████╔╝██║╚██████╗██║  ██║██║ ╚████║\n\
+ ╚═════╝ ╚═════╝ ╚═╝ ╚═════╝╚═╝  ╚═╝╚═╝  ╚═══╝\x1b[0m \x1b[38;5;208mAI\x1b[0m ✨\n\n\
   \x1b[2mModel\x1b[0m            {}\n\
   \x1b[2mPermissions\x1b[0m      {}\n\
   \x1b[2mBranch\x1b[0m           {}\n\
@@ -3709,6 +5054,328 @@ impl LiveCli {
                 .map(|session| session.id)
                 .collect(),
         ))
+    }
+
+    fn augment_user_prompt_with_memory(
+        &self,
+        user: &str,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        let Some(bundle) = &self.memory else {
+            return Ok(user.to_string());
+        };
+        let ctx = bundle
+            .build_context_sync(user)
+            .map_err(|e: MemoryBundleError| -> Box<dyn std::error::Error> { Box::new(e) })?;
+        let trimmed = ctx.trim();
+        if trimmed.is_empty() {
+            Ok(user.to_string())
+        } else {
+            Ok(format!(
+                "## Memory context (fusion)\n{trimmed}\n\n---\n\n{user}"
+            ))
+        }
+    }
+
+    fn log_memory_turn_if_enabled(&self, raw_user_input: &str, summary: &runtime::TurnSummary) {
+        let Some(bundle) = &self.memory else {
+            return;
+        };
+        let assistant = final_assistant_text(summary);
+        if let Err(err) = bundle.record_turn_outcome_sync(raw_user_input, &assistant, &self.model) {
+            eprintln!("memory: failed to record turn: {err}");
+        }
+    }
+
+    /// Handles `/exact`, `/learning`, `/dream`, `/cards`, `/approve`, `/reject`, `/purge`.
+    /// Returns `None` when the line is not a memory command (fall through to normal parsing).
+    #[allow(clippy::too_many_lines)]
+    fn try_handle_memory_slash_line(
+        &mut self,
+        line: &str,
+    ) -> Result<Option<String>, Box<dyn std::error::Error>> {
+        use std::fmt::Write;
+
+        let t = line.trim();
+        let parts: Vec<&str> = t.split_whitespace().collect();
+        let Some(&first) = parts.first() else {
+            return Ok(None);
+        };
+        let is_memory_cmd = matches!(
+            first,
+            "/exact" | "/learning" | "/dream" | "/cards" | "/approve" | "/reject" | "/purge"
+        );
+        if !is_memory_cmd {
+            return Ok(None);
+        }
+        let Some(bundle) = &self.memory else {
+            return Ok(Some(
+                "Dual-track memory is not available (initialization failed).".into(),
+            ));
+        };
+
+        match parts.as_slice() {
+            ["/exact", "list"] => {
+                let doc: ExactMemoryDocument = memory_block_on(bundle.exact.load_or_default())
+                    .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })?;
+                Ok(Some(format_indexed_list(&doc)))
+            }
+            ["/exact", "add", rest @ ..] if !rest.is_empty() => {
+                let content = rest.join(" ");
+                memory_block_on(bundle.exact.append_text_note(&content))
+                    .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })?;
+                Ok(Some("Added to exact memory.".into()))
+            }
+            ["/exact", "add"] => Ok(Some("Usage: /exact add <content>".into())),
+            ["/exact", "rm", idx] => {
+                let n: usize = idx
+                    .parse()
+                    .map_err(|_| -> Box<dyn std::error::Error> { "invalid index".into() })?;
+                memory_block_on(bundle.exact.remove_entry_by_index(n))
+                    .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })?;
+                Ok(Some(format!("Removed exact entry [{n}].")))
+            }
+            ["/exact", ..] => Ok(Some(
+                "Usage:\n  /exact add <content>\n  /exact list\n  /exact rm <index>".into(),
+            )),
+            ["/learning", "feedback", sign] if *sign == "+" || *sign == "-" => {
+                let is_positive = *sign == "+";
+                if let Ok(tail) = tail_entries_sync(512) {
+                    if let Some(mem_id) = tail
+                        .iter()
+                        .rev()
+                        .find_map(|e| e.learning_memory_id.clone())
+                    {
+                        let n = memory_block_on(bundle.learning.feedback(&mem_id, is_positive))
+                            .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })?;
+                        if n > 0 {
+                            return Ok(Some(format!(
+                                "Applied feedback to learning row `{mem_id}` ({n} update(s))."
+                            )));
+                        }
+                    }
+                }
+                let delta = if is_positive { 0.1 } else { -0.1 };
+                let n = memory_block_on(bundle.learning.feedback_delta(delta))
+                    .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })?;
+                Ok(Some(format!(
+                    "Updated importance on {n} row(s) (fallback: last retrieved / last added)."
+                )))
+            }
+            ["/learning", ..] => Ok(Some(
+                "Usage: /learning feedback +   (thumbs up)\n       /learning feedback -   (thumbs down)"
+                    .into(),
+            )),
+            ["/dream"] => {
+                let cards = bundle.run_dream_heuristic().map_err(|e| -> Box<dyn std::error::Error> {
+                    Box::new(e)
+                })?;
+                if cards.is_empty() {
+                    Ok(Some(
+                        "Started offline dream cycle on learning memory (non-blocking). \
+                         Check /cards shortly for new hypotheses."
+                            .into(),
+                    ))
+                } else {
+                    let mut s = String::from("Dream synthesis — new hypothesis cards:\n\n");
+                    for (i, c) in cards.iter().enumerate() {
+                        let _ = writeln!(s, "[{i}] id={} conf={:.2}", c.id, c.confidence);
+                        let _ = writeln!(s, "  hypothesis: {}", c.hypothesis);
+                        let _ = writeln!(s, "  evidence: {}", c.evidence);
+                        let _ = writeln!(s);
+                    }
+                    s.push_str("Use /cards to review pending cards, /approve <i> or /reject <i>.");
+                    Ok(Some(s))
+                }
+            }
+            ["/cards"] => {
+                let list = dream_cards::list_pending_sync()
+                    .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })?;
+                if list.is_empty() {
+                    return Ok(Some("(no pending dream cards)".into()));
+                }
+                let mut s = String::from("Pending dream cards (index for /approve /reject):\n\n");
+                for (i, c) in list.iter().enumerate() {
+                    let _ = writeln!(s, "[{i}] id={} conf={:.2}", c.id, c.confidence);
+                    let _ = writeln!(s, "  hypothesis: {}", c.hypothesis);
+                    let _ = writeln!(s, "  evidence: {}", c.evidence);
+                    let _ = writeln!(s);
+                }
+                Ok(Some(s))
+            }
+            ["/approve", idx] => {
+                let i: usize = idx
+                    .parse()
+                    .map_err(|_| -> Box<dyn std::error::Error> { "invalid index".into() })?;
+                let Some(card) = dream_cards::take_pending_sync(i)
+                    .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })?
+                else {
+                    return Ok(Some(format!("No pending card at index [{i}].")));
+                };
+                let payload = json!({
+                    "source": "dream_card",
+                    "dream_card_id": card.id,
+                    "hypothesis": card.hypothesis,
+                    "evidence": card.evidence,
+                    "confidence": card.confidence,
+                });
+                memory_block_on(bundle.exact.append_json_entry(
+                    payload,
+                    vec!["approved-dream".into(), "exact".into()],
+                ))
+                .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })?;
+                Ok(Some(format!(
+                    "Approved card [{}] into exact memory.",
+                    card.id
+                )))
+            }
+            ["/reject", idx] => {
+                let i: usize = idx
+                    .parse()
+                    .map_err(|_| -> Box<dyn std::error::Error> { "invalid index".into() })?;
+                let Some(card) = dream_cards::take_pending_sync(i)
+                    .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })?
+                else {
+                    return Ok(Some(format!("No pending card at index [{i}].")));
+                };
+                Ok(Some(format!("Rejected and removed card [{}].", card.id)))
+            }
+            ["/purge"] => {
+                let n = memory_block_on(bundle.learning.purge_low_importance(0.2))
+                    .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })?;
+                Ok(Some(format!(
+                    "Purged learning rows with importance < 0.2 ({n} deleted)."
+                )))
+            }
+            ["/purge", ..] => Ok(Some("Usage: /purge".into())),
+            ["/dream", ..] => Ok(Some("Usage: /dream".into())),
+            ["/cards", ..] => Ok(Some("Usage: /cards".into())),
+            ["/approve", ..] => Ok(Some("Usage: /approve <index>".into())),
+            ["/reject", ..] => Ok(Some("Usage: /reject <index>".into())),
+            _ => Ok(None),
+        }
+    }
+
+    fn persist_intent_os_audit_line(&self, raw_user_input: &str, result: &IntentOsRunResult) {
+        let path = intent_os_journal_path(&self.session.path);
+        if let Some(parent) = path.parent() {
+            if let Err(err) = fs::create_dir_all(parent) {
+                eprintln!("intent_os journal: mkdir {}: {err}", parent.display());
+                return;
+            }
+        }
+        let ts_ms = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        let line = json!({
+            "ts_ms": ts_ms,
+            "session_id": self.session.id,
+            "goal_preview": raw_user_input.chars().take(240).collect::<String>(),
+            "policy_allow": result.policy_decision.allow,
+            "policy_requires_approval": result.policy_decision.requires_approval,
+            "journal_entry": &result.journal_entry,
+        });
+        let payload = match serde_json::to_string(&line) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("intent_os journal: serialize: {err}");
+                return;
+            }
+        };
+        match fs::OpenOptions::new().create(true).append(true).open(&path) {
+            Ok(mut file) => {
+                if let Err(err) = writeln!(file, "{payload}") {
+                    eprintln!("intent_os journal: write {}: {err}", path.display());
+                }
+            }
+            Err(err) => eprintln!("intent_os journal: open {}: {err}", path.display()),
+        }
+    }
+
+    fn intent_os_preflight(
+        &self,
+        raw_user_input: &str,
+        json_mode: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let Some(ref cfg) = self.intent_os else {
+            return Ok(());
+        };
+        let intent_id = cfg
+            .intent_id
+            .clone()
+            .unwrap_or_else(|| stable_intent_id_from_goal(raw_user_input));
+        let risk_tier = if cfg.infer_risk_from_goal {
+            max_intent_risk_strictness(
+                cfg.risk_tier,
+                infer_intent_risk_tier_from_goal(raw_user_input),
+            )
+        } else {
+            cfg.risk_tier
+        };
+        let input = IntentInput {
+            intent_id,
+            goal: raw_user_input.to_string(),
+            risk_tier,
+        };
+        let provider = provider_slug_for_model(&self.model);
+        let result = run_intent_os_skeleton(input, provider, &self.model);
+        self.persist_intent_os_audit_line(raw_user_input, &result);
+
+        if !result.policy_decision.allow {
+            let report = render_decision_report(&result);
+            if json_mode {
+                eprintln!(
+                    "{}",
+                    json!({
+                        "type": "error",
+                        "error": "intent_os_blocked",
+                        "intent_os": {
+                            "report": report,
+                            "reason": result.policy_decision.reason,
+                        }
+                    })
+                );
+            } else {
+                eprintln!("{report}");
+            }
+            return Err("intent_os: policy blocked this turn (never_auto or equivalent)".into());
+        }
+
+        if result.policy_decision.requires_approval && !cfg.bypass_human_gate {
+            let report = render_decision_report(&result);
+            if json_mode {
+                eprintln!(
+                    "{}",
+                    json!({
+                        "type": "error",
+                        "error": "intent_os_approval_required",
+                        "intent_os": {
+                            "report": report,
+                            "hint": "Re-run with --intent-os-approve after human review, or use an interactive terminal to confirm.",
+                        }
+                    })
+                );
+                return Err("intent_os: human approval required for this risk tier".into());
+            }
+            if std::io::stdin().is_terminal() {
+                eprintln!("{report}");
+                eprint!("Intent OS: human approval is required for this turn. Proceed? [y/N]: ");
+                io::stderr().flush()?;
+                let mut buf = String::new();
+                io::stdin().read_line(&mut buf)?;
+                let ok = matches!(buf.trim().to_ascii_lowercase().as_str(), "y" | "yes");
+                if !ok {
+                    return Err("intent_os: aborted pending human approval".into());
+                }
+            } else {
+                eprintln!("{report}");
+                return Err(
+                    "intent_os: human approval required in non-interactive mode; use --intent-os-approve"
+                        .into(),
+                );
+            }
+        }
+
+        Ok(())
     }
 
     fn prepare_turn_runtime(
@@ -3739,7 +5406,14 @@ impl LiveCli {
         Ok(())
     }
 
-    fn run_turn(&mut self, input: &str) -> Result<(), Box<dyn std::error::Error>> {
+    /// Runs one REPL turn: `model_message` is what the API sees; `raw_user_for_memory_log` is
+    /// stored in learning + interaction log without fusion prefixes.
+    fn run_chat_turn_with_spinner(
+        &mut self,
+        raw_user_for_memory_log: &str,
+        model_message: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.intent_os_preflight(raw_user_for_memory_log, false)?;
         let (mut runtime, hook_abort_monitor) = self.prepare_turn_runtime(true)?;
         let mut spinner = Spinner::new();
         let mut stdout = io::stdout();
@@ -3749,7 +5423,7 @@ impl LiveCli {
             &mut stdout,
         )?;
         let mut permission_prompter = CliPermissionPrompter::new(self.permission_mode);
-        let result = runtime.run_turn(input, Some(&mut permission_prompter));
+        let result = runtime.run_turn(model_message, Some(&mut permission_prompter));
         hook_abort_monitor.stop();
         match result {
             Ok(summary) => {
@@ -3766,6 +5440,7 @@ impl LiveCli {
                         format_auto_compaction_notice(event.removed_message_count)
                     );
                 }
+                self.log_memory_turn_if_enabled(raw_user_for_memory_log, &summary);
                 self.persist_session()?;
                 Ok(())
             }
@@ -3779,6 +5454,11 @@ impl LiveCli {
                 Err(Box::new(error))
             }
         }
+    }
+
+    fn run_turn(&mut self, input: &str) -> Result<(), Box<dyn std::error::Error>> {
+        let augmented = self.augment_user_prompt_with_memory(input)?;
+        self.run_chat_turn_with_spinner(input, &augmented)
     }
 
     fn run_turn_with_output(
@@ -3795,12 +5475,15 @@ impl LiveCli {
     }
 
     fn run_prompt_compact(&mut self, input: &str) -> Result<(), Box<dyn std::error::Error>> {
+        self.intent_os_preflight(input, false)?;
+        let augmented = self.augment_user_prompt_with_memory(input)?;
         let (mut runtime, hook_abort_monitor) = self.prepare_turn_runtime(false)?;
         let mut permission_prompter = CliPermissionPrompter::new(self.permission_mode);
-        let result = runtime.run_turn(input, Some(&mut permission_prompter));
+        let result = runtime.run_turn(&augmented, Some(&mut permission_prompter));
         hook_abort_monitor.stop();
         let summary = result?;
         self.replace_runtime(runtime)?;
+        self.log_memory_turn_if_enabled(input, &summary);
         self.persist_session()?;
         let final_text = final_assistant_text(&summary);
         println!("{final_text}");
@@ -3808,12 +5491,15 @@ impl LiveCli {
     }
 
     fn run_prompt_json(&mut self, input: &str) -> Result<(), Box<dyn std::error::Error>> {
+        self.intent_os_preflight(input, true)?;
+        let augmented = self.augment_user_prompt_with_memory(input)?;
         let (mut runtime, hook_abort_monitor) = self.prepare_turn_runtime(false)?;
         let mut permission_prompter = CliPermissionPrompter::new(self.permission_mode);
-        let result = runtime.run_turn(input, Some(&mut permission_prompter));
+        let result = runtime.run_turn(&augmented, Some(&mut permission_prompter));
         hook_abort_monitor.stop();
         let summary = result?;
         self.replace_runtime(runtime)?;
+        self.log_memory_turn_if_enabled(input, &summary);
         self.persist_session()?;
         println!(
             "{}",
@@ -3949,7 +5635,10 @@ impl LiveCli {
             }
             SlashCommand::Skills { args } => {
                 match classify_skills_slash_command(args.as_deref()) {
-                    SkillSlashDispatch::Invoke(prompt) => self.run_turn(&prompt)?,
+                    SkillSlashDispatch::Invoke(prompt) => {
+                        let augmented = self.augment_user_prompt_with_memory(&prompt)?;
+                        self.run_chat_turn_with_spinner(&prompt, &augmented)?;
+                    }
                     SkillSlashDispatch::Local => {
                         Self::print_skills(args.as_deref(), CliOutputFormat::Text)?;
                     }
@@ -3958,6 +5647,73 @@ impl LiveCli {
             }
             SlashCommand::Doctor => {
                 println!("{}", render_doctor_report()?.render());
+                false
+            }
+            SlashCommand::HubMatch { query } => {
+                hub::run_hub_match(query.as_deref())?;
+                false
+            }
+            SlashCommand::HubVote { draft_id, up } => {
+                task_hub::run_hub_vote(draft_id, up)?;
+                false
+            }
+            SlashCommand::HubApplyProtocol { protocol_id } => {
+                task_hub::run_hub_apply(protocol_id)?;
+                false
+            }
+            SlashCommand::HubSync => {
+                task_hub::run_hub_sync()?;
+                false
+            }
+            SlashCommand::HubProtocolList => {
+                task_hub::run_hub_protocol_list()?;
+                false
+            }
+            SlashCommand::TaskNew { intent } => {
+                task_hub::run_task_new(&intent)?;
+                false
+            }
+            SlashCommand::TaskList => {
+                task_hub::run_task_list()?;
+                false
+            }
+            SlashCommand::TaskConfirm { session_id } => {
+                task_hub::run_task_confirm(session_id)?;
+                false
+            }
+            SlashCommand::TaskUpdate {
+                task_id,
+                status,
+                note,
+            } => {
+                task_hub::run_task_update(task_id, &status, note.as_deref())?;
+                false
+            }
+            SlashCommand::TaskPropose { intent } => {
+                task_hub::run_task_propose(&intent)?;
+                false
+            }
+            SlashCommand::TaskFeasibility { path } => {
+                task_hub::run_task_feasibility(&path)?;
+                false
+            }
+            SlashCommand::ClarifyAsk { intent } => {
+                task_hub::run_clarify_ask(&intent)?;
+                false
+            }
+            SlashCommand::ClarifyFinalize {
+                clarify_session_id,
+                answers_json,
+            } => {
+                task_hub::run_clarify_finalize(clarify_session_id, &answers_json)?;
+                false
+            }
+            SlashCommand::TermExplain { term } => {
+                task_hub::run_term_explain(&term)?;
+                false
+            }
+            SlashCommand::TermConfirm { glossary_id } => {
+                task_hub::run_term_confirm(glossary_id)?;
                 false
             }
             SlashCommand::History { count } => {
@@ -4308,7 +6064,7 @@ impl LiveCli {
         args: Option<&str>,
         output_format: CliOutputFormat,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        // `claw mcp serve` starts a stdio MCP server exposing claw's built-in
+        // `cuican mcp serve` starts a stdio MCP server exposing claw's built-in
         // tools. All other `mcp` subcommands fall through to the existing
         // configured-server reporter (`list`, `status`, ...).
         if matches!(args.map(str::trim), Some("serve")) {
@@ -4857,7 +6613,7 @@ fn render_repl_help() -> String {
         "  Tab                  Complete commands, modes, and recent sessions".to_string(),
         "  Ctrl-C               Clear input (or exit on empty prompt)".to_string(),
         "  Shift+Enter/Ctrl+J   Insert a newline".to_string(),
-        "  Auto-save            .claw/sessions/<session-id>.jsonl".to_string(),
+        "  Auto-save            .config/cuicanai/sessions/<session-id>.jsonl".to_string(),
         "  Resume latest        /resume latest".to_string(),
         "  Browse sessions      /session list".to_string(),
         "  Show prompt history  /history [count]".to_string(),
@@ -5158,22 +6914,22 @@ fn sandbox_json_value(status: &runtime::SandboxStatus) -> serde_json::Value {
 fn render_help_topic(topic: LocalHelpTopic) -> String {
     match topic {
         LocalHelpTopic::Status => "Status
-  Usage            claw status
+  Usage            cuican status
   Purpose          show the local workspace snapshot without entering the REPL
   Output           model, permissions, git state, config files, and sandbox status
-  Related          /status · claw --resume latest /status"
+  Related          /status · cuican --resume latest /status"
             .to_string(),
         LocalHelpTopic::Sandbox => "Sandbox
-  Usage            claw sandbox
+  Usage            cuican sandbox
   Purpose          inspect the resolved sandbox and isolation state for the current directory
   Output           namespace, network, filesystem, and fallback details
-  Related          /sandbox · claw status"
+  Related          /sandbox · cuican status"
             .to_string(),
         LocalHelpTopic::Doctor => "Doctor
-  Usage            claw doctor
+  Usage            cuican doctor
   Purpose          diagnose local auth, config, workspace, sandbox, and build metadata
   Output           local-only health report; no provider request or session resume required
-  Related          /doctor · claw --resume latest /doctor"
+  Related          /doctor · cuican --resume latest /doctor"
             .to_string(),
     }
 }
@@ -5329,7 +7085,7 @@ fn render_memory_report() -> Result<String, Box<dyn std::error::Error>> {
             } else {
                 preview
             };
-            lines.push(format!("  {}. {}", index + 1, file.path.display(),));
+            lines.push(format!("  {}. {}", index + 1, file.path.display()));
             lines.push(format!(
                 "     lines={} preview={}",
                 file.content.lines().count(),
@@ -5410,8 +7166,7 @@ fn render_diff_report_for(cwd: &Path) -> Result<String, Box<dyn std::error::Erro
         .args(["rev-parse", "--is-inside-work-tree"])
         .current_dir(cwd)
         .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+        .is_ok_and(|o| o.status.success());
     if !in_git_repo {
         return Ok(format!(
             "Diff\n  Result           no git repository\n  Detail           {} is not inside a git project",
@@ -5443,8 +7198,7 @@ fn render_diff_json_for(cwd: &Path) -> Result<serde_json::Value, Box<dyn std::er
         .args(["rev-parse", "--is-inside-work-tree"])
         .current_dir(cwd)
         .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+        .is_ok_and(|o| o.status.success());
     if !in_git_repo {
         return Ok(serde_json::json!({
             "kind": "diff",
@@ -5672,8 +7426,7 @@ fn command_exists(name: &str) -> bool {
     Command::new("which")
         .arg(name)
         .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false)
+        .is_ok_and(|output| output.status.success())
 }
 
 fn write_temp_text_file(
@@ -5851,7 +7604,7 @@ fn render_version_report() -> String {
     let git_sha = GIT_SHA.unwrap_or("unknown");
     let target = BUILD_TARGET.unwrap_or("unknown");
     format!(
-        "Claw Code\n  Version          {VERSION}\n  Git SHA          {git_sha}\n  Target           {target}\n  Build date       {DEFAULT_DATE}"
+        "CuicanAI\n  Version          {VERSION}\n  Git SHA          {git_sha}\n  Target           {target}\n  Build date       {DEFAULT_DATE}"
     )
 }
 
@@ -6727,33 +8480,23 @@ impl AnthropicRuntimeClient {
         // reads `ANTHROPIC_BASE_URL` and is required for the local
         // mock-server test harness
         // (`crates/rusty-claude-cli/tests/compact_output.rs`) to point
-        // claw at its fake Anthropic endpoint. We also attach a
+        // cuican at its fake Anthropic endpoint. We also attach a
         // session-scoped prompt cache on the Anthropic path; the
         // prompt cache is Anthropic-only so non-Anthropic variants
         // skip it.
-        let resolved_model = api::resolve_model_alias(&model);
-        let client = match detect_provider_kind(&resolved_model) {
-            ProviderKind::Anthropic => {
-                let auth = resolve_cli_auth_source()?;
-                let inner = AnthropicClient::from_auth(auth)
-                    .with_base_url(api::read_base_url())
-                    .with_prompt_cache(PromptCache::new(session_id));
-                ApiProviderClient::Anthropic(inner)
-            }
-            ProviderKind::Xai | ProviderKind::OpenAi => {
-                // The api crate's `ProviderClient::from_model_with_anthropic_auth`
-                // with `None` for the anthropic auth routes via
-                // `detect_provider_kind` and builds an
-                // `OpenAiCompatClient::from_env` with the matching
-                // `OpenAiCompatConfig` (openai / xai / dashscope).
-                // That reads the correct API-key env var and BASE_URL
-                // override internally, so this one call covers OpenAI,
-                // OpenRouter, xAI, DashScope, Ollama, and any other
-                // OpenAI-compat endpoint users configure via
-                // `OPENAI_BASE_URL` / `XAI_BASE_URL` / `DASHSCOPE_BASE_URL`.
-                ApiProviderClient::from_model_with_anthropic_auth(&resolved_model, None)?
-            }
+        let cfg = load_config().map_err(io::Error::other)?;
+        let resolved_model = if cfg.model.trim().is_empty() {
+            api::resolve_model_alias(&model)
+        } else {
+            api::resolve_model_alias(&cfg.model)
         };
+        // Config-file driven path: always prefer ~/.config/cuicanai/config.toml
+        // instead of ambient auth/base-url environment variables.
+        let auth = AuthSource::ApiKey(cfg.api_key.clone());
+        let inner = AnthropicClient::from_auth(auth)
+            .with_base_url(cfg.base_url.clone())
+            .with_prompt_cache(PromptCache::new(session_id));
+        let client = ApiProviderClient::Anthropic(inner);
         Ok(Self {
             runtime: tokio::runtime::Runtime::new()?,
             client,
@@ -7090,7 +8833,7 @@ fn format_context_window_blocked_error(session_id: &str, error: &api::ApiError) 
     lines.push("Recovery".to_string());
     lines.push("  Compact          /compact".to_string());
     lines.push(format!(
-        "  Resume compact   claw --resume {session_id} /compact"
+        "  Resume compact   cuican --resume {session_id} /compact"
     ));
     lines.push("  Fresh session    /clear --confirm".to_string());
     lines.push(
@@ -7347,6 +9090,16 @@ fn slash_command_completion_candidates_with_sessions(
         "/agents help",
         "/mcp help",
         "/skills help",
+        "/exact list",
+        "/exact add ",
+        "/exact rm ",
+        "/learning feedback +",
+        "/learning feedback -",
+        "/dream",
+        "/cards",
+        "/approve ",
+        "/reject ",
+        "/purge",
     ] {
         completions.insert(candidate.to_string());
     }
@@ -8106,44 +9859,44 @@ fn convert_messages(messages: &[ConversationMessage]) -> Vec<InputMessage> {
 
 #[allow(clippy::too_many_lines)]
 fn print_help_to(out: &mut impl Write) -> io::Result<()> {
-    writeln!(out, "claw v{VERSION}")?;
+    writeln!(out, "cuican v{VERSION}")?;
     writeln!(out)?;
     writeln!(out, "Usage:")?;
     writeln!(
         out,
-        "  claw [--model MODEL] [--allowedTools TOOL[,TOOL...]]"
+        "  cuican [--model MODEL] [--allowedTools TOOL[,TOOL...]]"
     )?;
     writeln!(out, "      Start the interactive REPL")?;
     writeln!(
         out,
-        "  claw [--model MODEL] [--output-format text|json] prompt TEXT"
+        "  cuican [--model MODEL] [--output-format text|json] prompt TEXT"
     )?;
     writeln!(out, "      Send one prompt and exit")?;
     writeln!(
         out,
-        "  claw [--model MODEL] [--output-format text|json] TEXT"
+        "  cuican [--model MODEL] [--output-format text|json] TEXT"
     )?;
     writeln!(out, "      Shorthand non-interactive prompt mode")?;
     writeln!(
         out,
-        "  claw --resume [SESSION.jsonl|session-id|latest] [/status] [/compact] [...]"
+        "  cuican --resume [SESSION.jsonl|session-id|latest] [/status] [/compact] [...]"
     )?;
     writeln!(
         out,
         "      Inspect or maintain a saved session without entering the REPL"
     )?;
-    writeln!(out, "  claw help")?;
+    writeln!(out, "  cuican help")?;
     writeln!(out, "      Alias for --help")?;
-    writeln!(out, "  claw version")?;
+    writeln!(out, "  cuican version")?;
     writeln!(out, "      Alias for --version")?;
-    writeln!(out, "  claw status")?;
+    writeln!(out, "  cuican status")?;
     writeln!(
         out,
         "      Show the current local workspace status snapshot"
     )?;
-    writeln!(out, "  claw sandbox")?;
+    writeln!(out, "  cuican sandbox")?;
     writeln!(out, "      Show the current sandbox isolation snapshot")?;
-    writeln!(out, "  claw doctor")?;
+    writeln!(out, "  cuican doctor")?;
     writeln!(
         out,
         "      Diagnose local auth, config, workspace, and sandbox health"
@@ -8153,16 +9906,27 @@ fn print_help_to(out: &mut impl Write) -> io::Result<()> {
         out,
         "      Warning: do not `{DEPRECATED_INSTALL_COMMAND}` (deprecated stub)"
     )?;
-    writeln!(out, "  claw dump-manifests [--manifests-dir PATH]")?;
-    writeln!(out, "  claw bootstrap-plan")?;
-    writeln!(out, "  claw agents")?;
-    writeln!(out, "  claw mcp")?;
-    writeln!(out, "  claw skills")?;
-    writeln!(out, "  claw system-prompt [--cwd PATH] [--date YYYY-MM-DD]")?;
-    writeln!(out, "  claw init")?;
+    writeln!(out, "  cuican dump-manifests [--manifests-dir PATH]")?;
+    writeln!(out, "  cuican bootstrap-plan")?;
     writeln!(
         out,
-        "  claw export [PATH] [--session SESSION] [--output PATH]"
+        "  cuican intent-os run --goal <TEXT> [--risk-tier auto|human_required|never_auto] ..."
+    )?;
+    writeln!(
+        out,
+        "  cuican intent-os rollback --journal-json '<json>' [--execute]"
+    )?;
+    writeln!(out, "  cuican agents")?;
+    writeln!(out, "  cuican mcp")?;
+    writeln!(out, "  cuican skills")?;
+    writeln!(
+        out,
+        "  cuican system-prompt [--cwd PATH] [--date YYYY-MM-DD]"
+    )?;
+    writeln!(out, "  cuican init")?;
+    writeln!(
+        out,
+        "  cuican export [PATH] [--session SESSION] [--output PATH]"
     )?;
     writeln!(
         out,
@@ -8177,6 +9941,22 @@ fn print_help_to(out: &mut impl Write) -> io::Result<()> {
     writeln!(
         out,
         "  --output-format FORMAT     Non-interactive output format: text or json"
+    )?;
+    writeln!(
+        out,
+        "  --intent-os                Run Intent OS policy gate before each LLM turn (with --intent-os-risk-tier, etc.)"
+    )?;
+    writeln!(
+        out,
+        "  --intent-os-risk-tier TIER Floor: auto | human_required | never_auto (implies --intent-os). If omitted with --intent-os, infers stricter tier from goal text."
+    )?;
+    writeln!(
+        out,
+        "  --intent-os-intent-id ID   Fixed intent id for gated turns (optional)"
+    )?;
+    writeln!(
+        out,
+        "  --intent-os-approve        Skip interactive approval when risk tier is human_required"
     )?;
     writeln!(
         out,
@@ -8212,7 +9992,7 @@ fn print_help_to(out: &mut impl Write) -> io::Result<()> {
     writeln!(out, "Session shortcuts:")?;
     writeln!(
         out,
-        "  REPL turns auto-save to .claw/sessions/<session-id>.{PRIMARY_SESSION_EXTENSION}"
+        "  REPL turns auto-save to .config/cuicanai/sessions/<session-id>.{PRIMARY_SESSION_EXTENSION}"
     )?;
     writeln!(
         out,
@@ -8223,33 +10003,33 @@ fn print_help_to(out: &mut impl Write) -> io::Result<()> {
         "  Use /session list in the REPL to browse managed sessions"
     )?;
     writeln!(out, "Examples:")?;
-    writeln!(out, "  claw --model claude-opus \"summarize this repo\"")?;
+    writeln!(out, "  cuican --model claude-opus \"summarize this repo\"")?;
     writeln!(
         out,
-        "  claw --output-format json prompt \"explain src/main.rs\""
+        "  cuican --output-format json prompt \"explain src/main.rs\""
     )?;
-    writeln!(out, "  claw --compact \"summarize Cargo.toml\" | wc -l")?;
+    writeln!(out, "  cuican --compact \"summarize Cargo.toml\" | wc -l")?;
     writeln!(
         out,
-        "  claw --allowedTools read,glob \"summarize Cargo.toml\""
+        "  cuican --allowedTools read,glob \"summarize Cargo.toml\""
     )?;
-    writeln!(out, "  claw --resume {LATEST_SESSION_REFERENCE}")?;
+    writeln!(out, "  cuican --resume {LATEST_SESSION_REFERENCE}")?;
     writeln!(
         out,
-        "  claw --resume {LATEST_SESSION_REFERENCE} /status /diff /export notes.txt"
+        "  cuican --resume {LATEST_SESSION_REFERENCE} /status /diff /export notes.txt"
     )?;
-    writeln!(out, "  claw agents")?;
-    writeln!(out, "  claw mcp show my-server")?;
-    writeln!(out, "  claw /skills")?;
-    writeln!(out, "  claw doctor")?;
+    writeln!(out, "  cuican agents")?;
+    writeln!(out, "  cuican mcp show my-server")?;
+    writeln!(out, "  cuican /skills")?;
+    writeln!(out, "  cuican doctor")?;
     writeln!(out, "  source of truth: {OFFICIAL_REPO_URL}")?;
     writeln!(
         out,
         "  do not run `{DEPRECATED_INSTALL_COMMAND}` — it installs a deprecated stub"
     )?;
-    writeln!(out, "  claw init")?;
-    writeln!(out, "  claw export")?;
-    writeln!(out, "  claw export conversation.md")?;
+    writeln!(out, "  cuican init")?;
+    writeln!(out, "  cuican export")?;
+    writeln!(out, "  cuican export conversation.md")?;
     Ok(())
 }
 
@@ -8303,8 +10083,9 @@ mod tests {
         PluginManager, PluginManagerConfig, PluginTool, PluginToolDefinition, PluginToolPermission,
     };
     use runtime::{
-        load_oauth_credentials, save_oauth_credentials, AssistantEvent, ConfigLoader, ContentBlock,
-        ConversationMessage, MessageRole, OAuthConfig, PermissionMode, Session, ToolExecutor,
+        intent_os::IntentRiskTier, load_oauth_credentials, save_oauth_credentials, AssistantEvent,
+        ConfigLoader, ContentBlock, ConversationMessage, MessageRole, OAuthConfig, PermissionMode,
+        Session, ToolExecutor,
     };
     use serde_json::json;
     use std::fs;
@@ -8415,7 +10196,7 @@ mod tests {
         );
         assert!(rendered.contains("Compact          /compact"), "{rendered}");
         assert!(
-            rendered.contains("Resume compact   claw --resume session-issue-32 /compact"),
+            rendered.contains("Resume compact   cuican --resume session-issue-32 /compact"),
             "{rendered}"
         );
         assert!(
@@ -8486,7 +10267,7 @@ mod tests {
         );
         assert!(rendered.contains("Compact          /compact"), "{rendered}");
         assert!(
-            rendered.contains("Resume compact   claw --resume session-issue-32 /compact"),
+            rendered.contains("Resume compact   cuican --resume session-issue-32 /compact"),
             "{rendered}"
         );
     }
@@ -8602,6 +10383,7 @@ mod tests {
                 base_commit: None,
                 reasoning_effort: None,
                 allow_broad_cwd: false,
+                intent_os: None,
             }
         );
     }
@@ -8620,16 +10402,16 @@ mod tests {
         )
         .expect("project config should write");
 
-        let original_config_home = std::env::var("CLAW_CONFIG_HOME").ok();
+        let original_config_home = std::env::var("CUICAN_CONFIG_HOME").ok();
         let original_permission_mode = std::env::var("RUSTY_CLAUDE_PERMISSION_MODE").ok();
-        std::env::set_var("CLAW_CONFIG_HOME", &config_home);
+        std::env::set_var("CUICAN_CONFIG_HOME", &config_home);
         std::env::remove_var("RUSTY_CLAUDE_PERMISSION_MODE");
 
         let resolved = with_current_dir(&cwd, super::default_permission_mode);
 
         match original_config_home {
-            Some(value) => std::env::set_var("CLAW_CONFIG_HOME", value),
-            None => std::env::remove_var("CLAW_CONFIG_HOME"),
+            Some(value) => std::env::set_var("CUICAN_CONFIG_HOME", value),
+            None => std::env::remove_var("CUICAN_CONFIG_HOME"),
         }
         match original_permission_mode {
             Some(value) => std::env::set_var("RUSTY_CLAUDE_PERMISSION_MODE", value),
@@ -8654,16 +10436,16 @@ mod tests {
         )
         .expect("project config should write");
 
-        let original_config_home = std::env::var("CLAW_CONFIG_HOME").ok();
+        let original_config_home = std::env::var("CUICAN_CONFIG_HOME").ok();
         let original_permission_mode = std::env::var("RUSTY_CLAUDE_PERMISSION_MODE").ok();
-        std::env::set_var("CLAW_CONFIG_HOME", &config_home);
+        std::env::set_var("CUICAN_CONFIG_HOME", &config_home);
         std::env::set_var("RUSTY_CLAUDE_PERMISSION_MODE", "read-only");
 
         let resolved = with_current_dir(&cwd, super::default_permission_mode);
 
         match original_config_home {
-            Some(value) => std::env::set_var("CLAW_CONFIG_HOME", value),
-            None => std::env::remove_var("CLAW_CONFIG_HOME"),
+            Some(value) => std::env::set_var("CUICAN_CONFIG_HOME", value),
+            None => std::env::remove_var("CUICAN_CONFIG_HOME"),
         }
         match original_permission_mode {
             Some(value) => std::env::set_var("RUSTY_CLAUDE_PERMISSION_MODE", value),
@@ -8680,10 +10462,10 @@ mod tests {
         let config_home = temp_dir();
         std::fs::create_dir_all(&config_home).expect("config home should exist");
 
-        let original_config_home = std::env::var("CLAW_CONFIG_HOME").ok();
+        let original_config_home = std::env::var("CUICAN_CONFIG_HOME").ok();
         let original_api_key = std::env::var("ANTHROPIC_API_KEY").ok();
         let original_auth_token = std::env::var("ANTHROPIC_AUTH_TOKEN").ok();
-        std::env::set_var("CLAW_CONFIG_HOME", &config_home);
+        std::env::set_var("CUICAN_CONFIG_HOME", &config_home);
         std::env::remove_var("ANTHROPIC_API_KEY");
         std::env::remove_var("ANTHROPIC_AUTH_TOKEN");
 
@@ -8699,8 +10481,8 @@ mod tests {
             .expect_err("saved oauth should be ignored without env auth");
 
         match original_config_home {
-            Some(value) => std::env::set_var("CLAW_CONFIG_HOME", value),
-            None => std::env::remove_var("CLAW_CONFIG_HOME"),
+            Some(value) => std::env::set_var("CUICAN_CONFIG_HOME", value),
+            None => std::env::remove_var("CUICAN_CONFIG_HOME"),
         }
         match original_api_key {
             Some(value) => std::env::set_var("ANTHROPIC_API_KEY", value),
@@ -8736,8 +10518,50 @@ mod tests {
                 base_commit: None,
                 reasoning_effort: None,
                 allow_broad_cwd: false,
+                intent_os: None,
             }
         );
+    }
+
+    #[test]
+    fn parses_intent_os_run_subcommand() {
+        let _guard = env_lock();
+        std::env::remove_var("RUSTY_CLAUDE_PERMISSION_MODE");
+        let args = vec![
+            "intent-os".to_string(),
+            "run".to_string(),
+            "--goal".to_string(),
+            "ship patch".to_string(),
+            "--risk-tier".to_string(),
+            "auto".to_string(),
+        ];
+        assert!(matches!(
+            parse_args(&args).expect("args should parse"),
+            CliAction::IntentOsRun { ref goal, ref risk_tier, .. }
+                if goal == "ship patch" && *risk_tier == IntentRiskTier::Auto
+        ));
+    }
+
+    #[test]
+    fn parses_goal_run_subcommand() {
+        let _guard = env_lock();
+        std::env::remove_var("RUSTY_CLAUDE_PERMISSION_MODE");
+        let args = vec![
+            "goal".to_string(),
+            "run".to_string(),
+            "--session".to_string(),
+            "latest".to_string(),
+            "--goal".to_string(),
+            "close the loop".to_string(),
+        ];
+        assert!(matches!(
+            parse_args(&args).expect("args should parse"),
+            CliAction::GoalRun {
+                ref session_reference,
+                ref goal,
+                ..
+            } if session_reference == "latest" && goal == "close the loop"
+        ));
     }
 
     #[test]
@@ -8827,6 +10651,7 @@ mod tests {
                 base_commit: None,
                 reasoning_effort: None,
                 allow_broad_cwd: false,
+                intent_os: None,
             }
         );
     }
@@ -8858,6 +10683,7 @@ mod tests {
                 base_commit: None,
                 reasoning_effort: None,
                 allow_broad_cwd: false,
+                intent_os: None,
             }
         );
     }
@@ -8901,6 +10727,7 @@ mod tests {
                 base_commit: None,
                 reasoning_effort: None,
                 allow_broad_cwd: false,
+                intent_os: None,
             }
         );
     }
@@ -8928,8 +10755,8 @@ mod tests {
         )
         .expect("project config should write");
 
-        let original_config_home = std::env::var("CLAW_CONFIG_HOME").ok();
-        std::env::set_var("CLAW_CONFIG_HOME", &config_home);
+        let original_config_home = std::env::var("CUICAN_CONFIG_HOME").ok();
+        std::env::set_var("CUICAN_CONFIG_HOME", &config_home);
 
         // when
         let direct = with_current_dir(&cwd, || resolve_model_alias_with_config("fast"));
@@ -8939,8 +10766,8 @@ mod tests {
         let builtin = with_current_dir(&cwd, || resolve_model_alias_with_config("haiku"));
 
         match original_config_home {
-            Some(value) => std::env::set_var("CLAW_CONFIG_HOME", value),
-            None => std::env::remove_var("CLAW_CONFIG_HOME"),
+            Some(value) => std::env::set_var("CUICAN_CONFIG_HOME", value),
+            None => std::env::remove_var("CUICAN_CONFIG_HOME"),
         }
         std::fs::remove_dir_all(root).expect("temp config root should clean up");
 
@@ -8980,6 +10807,7 @@ mod tests {
                 base_commit: None,
                 reasoning_effort: None,
                 allow_broad_cwd: false,
+                intent_os: None,
             }
         );
     }
@@ -9001,6 +10829,7 @@ mod tests {
                 base_commit: None,
                 reasoning_effort: None,
                 allow_broad_cwd: false,
+                intent_os: None,
             }
         );
     }
@@ -9031,6 +10860,7 @@ mod tests {
                 base_commit: None,
                 reasoning_effort: None,
                 allow_broad_cwd: false,
+                intent_os: None,
             }
         );
     }
@@ -9058,6 +10888,7 @@ mod tests {
                 base_commit: None,
                 reasoning_effort: None,
                 allow_broad_cwd: false,
+                intent_os: None,
             }
         );
     }
@@ -9161,6 +10992,7 @@ mod tests {
                 base_commit: None,
                 reasoning_effort: None,
                 allow_broad_cwd: false,
+                intent_os: None,
             }
         );
         assert_eq!(
@@ -9573,6 +11405,7 @@ mod tests {
                 base_commit: None,
                 reasoning_effort: None,
                 allow_broad_cwd: false,
+                intent_os: None,
             }
         );
     }
@@ -9641,6 +11474,7 @@ mod tests {
                 base_commit: None,
                 reasoning_effort: None,
                 allow_broad_cwd: false,
+                intent_os: None,
             }
         );
         assert_eq!(
@@ -9668,12 +11502,13 @@ mod tests {
                 base_commit: None,
                 reasoning_effort: None,
                 allow_broad_cwd: false,
+                intent_os: None,
             }
         );
         let error = parse_args(&["/status".to_string()])
             .expect_err("/status should remain REPL-only when invoked directly");
         assert!(error.contains("interactive-only"));
-        assert!(error.contains("claw --resume SESSION.jsonl /status"));
+        assert!(error.contains("cuican --resume SESSION.jsonl /status"));
     }
 
     #[test]
@@ -9777,7 +11612,7 @@ mod tests {
         let error = parse_args(&["--resum".to_string()]).expect_err("unknown option should fail");
         assert!(error.contains("unknown option: --resum"));
         assert!(error.contains("Did you mean --resume?"));
-        assert!(error.contains("claw --help"));
+        assert!(error.contains("cuican --help"));
     }
 
     #[test]
@@ -9929,7 +11764,7 @@ mod tests {
         assert!(help.contains("/agents"));
         assert!(help.contains("/skills"));
         assert!(help.contains("/exit"));
-        assert!(help.contains("Auto-save            .claw/sessions/<session-id>.jsonl"));
+        assert!(help.contains("Auto-save            .config/cuicanai/sessions/<session-id>.jsonl"));
         assert!(help.contains("Resume latest        /resume latest"));
     }
 
@@ -9957,6 +11792,15 @@ mod tests {
         std::env::set_var("ANTHROPIC_API_KEY", "test-dummy-key-for-banner-test");
         let root = temp_dir();
         fs::create_dir_all(&root).expect("root dir");
+        let config_home = root.join("config-home");
+        fs::create_dir_all(&config_home).expect("config home dir");
+        fs::write(
+            config_home.join("config.toml"),
+            "api_key = \"test\"\nbase_url = \"https://api.anthropic.com\"\nmodel = \"claude-sonnet-4-6\"\ntimeout_ms = 30000\n",
+        )
+        .expect("config should write");
+        let original_config_home = std::env::var("CUICAN_CONFIG_HOME").ok();
+        std::env::set_var("CUICAN_CONFIG_HOME", &config_home);
 
         let banner = with_current_dir(&root, || {
             LiveCli::new(
@@ -9964,6 +11808,7 @@ mod tests {
                 true,
                 None,
                 PermissionMode::DangerFullAccess,
+                None,
             )
             .expect("cli should initialize")
             .startup_banner()
@@ -9972,6 +11817,10 @@ mod tests {
         assert!(banner.contains("Tab"));
         assert!(banner.contains("workflow completions"));
 
+        match original_config_home {
+            Some(value) => std::env::set_var("CUICAN_CONFIG_HOME", value),
+            None => std::env::remove_var("CUICAN_CONFIG_HOME"),
+        }
         fs::remove_dir_all(root).expect("cleanup temp dir");
         std::env::remove_var("ANTHROPIC_API_KEY");
     }
@@ -10010,7 +11859,7 @@ mod tests {
         fs::create_dir_all(&root).expect("root dir");
         let config_home = root.join("config");
         fs::create_dir_all(&config_home).expect("config home dir");
-        std::env::set_var("CLAW_CONFIG_HOME", &config_home);
+        std::env::set_var("CUICAN_CONFIG_HOME", &config_home);
         std::env::remove_var("ANTHROPIC_MODEL");
         std::env::set_var("ANTHROPIC_MODEL", "sonnet");
 
@@ -10019,7 +11868,7 @@ mod tests {
         assert_eq!(resolved, "claude-sonnet-4-6");
 
         std::env::remove_var("ANTHROPIC_MODEL");
-        std::env::remove_var("CLAW_CONFIG_HOME");
+        std::env::remove_var("CUICAN_CONFIG_HOME");
         fs::remove_dir_all(root).expect("cleanup temp dir");
     }
 
@@ -10030,14 +11879,14 @@ mod tests {
         fs::create_dir_all(&root).expect("root dir");
         let config_home = root.join("config");
         fs::create_dir_all(&config_home).expect("config home dir");
-        std::env::set_var("CLAW_CONFIG_HOME", &config_home);
+        std::env::set_var("CUICAN_CONFIG_HOME", &config_home);
         std::env::remove_var("ANTHROPIC_MODEL");
 
         let resolved = with_current_dir(&root, || resolve_repl_model(DEFAULT_MODEL.to_string()));
 
         assert_eq!(resolved, DEFAULT_MODEL);
 
-        std::env::remove_var("CLAW_CONFIG_HOME");
+        std::env::remove_var("CUICAN_CONFIG_HOME");
         fs::remove_dir_all(root).expect("cleanup temp dir");
     }
 
@@ -10120,19 +11969,19 @@ mod tests {
         let mut help = Vec::new();
         print_help_to(&mut help).expect("help should render");
         let help = String::from_utf8(help).expect("help should be utf8");
-        assert!(help.contains("claw help"));
-        assert!(help.contains("claw version"));
-        assert!(help.contains("claw status"));
-        assert!(help.contains("claw sandbox"));
-        assert!(help.contains("claw init"));
-        assert!(help.contains("claw agents"));
-        assert!(help.contains("claw mcp"));
-        assert!(help.contains("claw skills"));
-        assert!(help.contains("claw /skills"));
+        assert!(help.contains("cuican help"));
+        assert!(help.contains("cuican version"));
+        assert!(help.contains("cuican status"));
+        assert!(help.contains("cuican sandbox"));
+        assert!(help.contains("cuican init"));
+        assert!(help.contains("cuican agents"));
+        assert!(help.contains("cuican mcp"));
+        assert!(help.contains("cuican skills"));
+        assert!(help.contains("cuican /skills"));
         assert!(help.contains("ultraworkers/claw-code"));
         assert!(help.contains("cargo install claw-code"));
-        assert!(!help.contains("claw login"));
-        assert!(!help.contains("claw logout"));
+        assert!(!help.contains("cuican login"));
+        assert!(!help.contains("cuican logout"));
     }
 
     #[test]
@@ -10526,10 +12375,10 @@ UU conflicted.rs",
         let mut help = Vec::new();
         print_help_to(&mut help).expect("help should render");
         let help = String::from_utf8(help).expect("help should be utf8");
-        assert!(help.contains("claw --resume [SESSION.jsonl|session-id|latest]"));
+        assert!(help.contains("cuican --resume [SESSION.jsonl|session-id|latest]"));
         assert!(help.contains("Use `latest` with --resume, /resume, or /session switch"));
-        assert!(help.contains("claw --resume latest"));
-        assert!(help.contains("claw --resume latest /status /diff /export notes.txt"));
+        assert!(help.contains("cuican --resume latest"));
+        assert!(help.contains("cuican --resume latest /status /diff /export notes.txt"));
     }
 
     #[test]
@@ -10671,7 +12520,7 @@ UU conflicted.rs",
     fn resume_usage_mentions_latest_shortcut() {
         let usage = render_resume_usage();
         assert!(usage.contains("/resume <session-path|session-id|latest>"));
-        assert!(usage.contains(".claw/sessions/<session-id>.jsonl"));
+        assert!(usage.contains(".config/cuicanai/sessions/<session-id>.jsonl"));
         assert!(usage.contains("/session list"));
     }
 
@@ -11447,6 +13296,14 @@ UU conflicted.rs",
         // set/remove ANTHROPIC_API_KEY do not race with this test.
         let _guard = env_lock();
         let config_home = temp_dir();
+        fs::create_dir_all(&config_home).expect("config home");
+        fs::write(
+            config_home.join("config.toml"),
+            "api_key = \"test\"\nbase_url = \"https://api.anthropic.com\"\nmodel = \"claude-sonnet-4-6\"\ntimeout_ms = 30000\n",
+        )
+        .expect("config should write");
+        let original_config_home = std::env::var("CUICAN_CONFIG_HOME").ok();
+        std::env::set_var("CUICAN_CONFIG_HOME", &config_home);
         // Inject a dummy API key so runtime construction succeeds without real credentials.
         // This test only exercises plugin lifecycle (init/shutdown), never calls the API.
         std::env::set_var("ANTHROPIC_API_KEY", "test-dummy-key-for-plugin-lifecycle");
@@ -11498,6 +13355,10 @@ UU conflicted.rs",
         let _ = fs::remove_dir_all(config_home);
         let _ = fs::remove_dir_all(workspace);
         let _ = fs::remove_dir_all(source_root);
+        match original_config_home {
+            Some(value) => std::env::set_var("CUICAN_CONFIG_HOME", value),
+            None => std::env::remove_var("CUICAN_CONFIG_HOME"),
+        }
         std::env::remove_var("ANTHROPIC_API_KEY");
     }
 
