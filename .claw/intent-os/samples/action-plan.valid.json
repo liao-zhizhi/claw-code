@@ -1,0 +1,23 @@
+{
+  "plan_id": "plan-sample-001",
+  "intent_id": "sample-intent-001",
+  "steps": [
+    {
+      "step_id": "step-1",
+      "action": "Review checklist items",
+      "tool": "read_only",
+      "risk_tier": "auto",
+      "approval_required": false
+    }
+  ],
+  "policy_checkpoints": [
+    "verify human_required gates"
+  ],
+  "evidence_strategy": {
+    "fact_sources": [
+      "task board",
+      "runbook"
+    ],
+    "assumption_policy": "label_assumptions_explicitly"
+  }
+}
