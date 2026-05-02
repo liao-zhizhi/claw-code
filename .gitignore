@@ -8,5 +8,6 @@ archive/
 # Claw Code local artifacts
 .claw/settings.local.json
 .claw/sessions/
+.claw/verification-run-log.txt
 .clawhip/
 status-help.txt

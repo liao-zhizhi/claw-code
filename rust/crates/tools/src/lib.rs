@@ -3473,7 +3473,22 @@ fn parse_skill_frontmatter_value(contents: &str, key: &str) -> Option<String> {
 
 const DEFAULT_AGENT_MODEL: &str = "claude-opus-4-6";
 const DEFAULT_AGENT_SYSTEM_DATE: &str = "2026-03-31";
-const DEFAULT_AGENT_MAX_ITERATIONS: usize = 32;
+/// Sub-agent model↔tool loop budget (default). Override with `CUICAN_AGENT_MAX_ITERATIONS`
+/// (clamped to 8–512).
+const DEFAULT_AGENT_MAX_ITERATIONS: usize = 96;
+const MIN_AGENT_MAX_ITERATIONS: usize = 8;
+const MAX_AGENT_MAX_ITERATIONS: usize = 512;
+
+fn agent_max_iterations_from_env() -> usize {
+    match std::env::var("CUICAN_AGENT_MAX_ITERATIONS") {
+        Ok(raw) => raw
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(DEFAULT_AGENT_MAX_ITERATIONS)
+            .clamp(MIN_AGENT_MAX_ITERATIONS, MAX_AGENT_MAX_ITERATIONS),
+        Err(_) => DEFAULT_AGENT_MAX_ITERATIONS,
+    }
+}
 
 fn execute_agent(input: AgentInput) -> Result<AgentOutput, String> {
     execute_agent_with_spawn(input, spawn_agent_job)
@@ -3587,7 +3602,8 @@ fn spawn_agent_job(job: AgentJob) -> Result<(), String> {
 }
 
 fn run_agent_job(job: &AgentJob) -> Result<(), String> {
-    let mut runtime = build_agent_runtime(job)?.with_max_iterations(DEFAULT_AGENT_MAX_ITERATIONS);
+    let mut runtime =
+        build_agent_runtime(job)?.with_max_iterations(agent_max_iterations_from_env());
     let summary = runtime
         .run_turn(job.prompt.clone(), None)
         .map_err(|error| error.to_string())?;

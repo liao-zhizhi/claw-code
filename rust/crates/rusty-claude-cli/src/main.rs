@@ -53,17 +53,19 @@ use render::{MarkdownStreamState, Spinner, TerminalRenderer};
 use runtime::{
     check_base_commit, format_stale_base_warning, format_usd,
     intent_os::{
-        execute_rollback, infer_intent_risk_tier_from_goal, max_intent_risk_strictness,
-        parse_intent_risk_tier, provider_slug_for_model, render_decision_report,
-        run_intent_os_skeleton, stable_intent_id_from_goal, ActionJournalEntry, IntentInput,
-        IntentOsRunResult, IntentRiskTier, RollbackMode,
+        dispatch_routed_plan_to_tasks, execute_rollback, infer_intent_risk_tier_from_goal,
+        max_intent_risk_strictness, parse_intent_risk_tier, provider_slug_for_model,
+        render_decision_report, run_intent_os_skeleton, stable_intent_id_from_goal,
+        ActionJournalEntry, IntentInput, IntentOsRunResult, IntentRiskTier, RollbackMode,
     },
     load_oauth_credentials, load_system_prompt, pricing_for_model, resolve_expected_base,
-    resolve_sandbox_status, ApiClient, ApiRequest, AssistantEvent, CompactionConfig, ConfigLoader,
-    ConfigSource, ContentBlock, ConversationMessage, ConversationRuntime, McpServer,
-    McpServerManager, McpServerSpec, McpTool, MessageRole, ModelPricing, PermissionMode,
-    PermissionPolicy, ProjectContext, PromptCacheEvent, ResolvedPermissionMode, RuntimeError,
-    Session, TokenUsage, ToolError, ToolExecutor, UsageTracker,
+    resolve_sandbox_status,
+    task_registry::TaskRegistry,
+    ApiClient, ApiRequest, AssistantEvent, CompactionConfig, ConfigLoader, ConfigSource,
+    ContentBlock, ConversationMessage, ConversationRuntime, McpServer, McpServerManager,
+    McpServerSpec, McpTool, MessageRole, ModelPricing, PermissionMode, PermissionPolicy,
+    ProjectContext, PromptCacheEvent, ResolvedPermissionMode, RuntimeError, Session, TokenUsage,
+    ToolError, ToolExecutor, UsageTracker,
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -90,7 +92,25 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const BUILD_TARGET: Option<&str> = option_env!("TARGET");
 const GIT_SHA: Option<&str> = option_env!("GIT_SHA");
 const INTERNAL_PROGRESS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(3);
-const POST_TOOL_STALL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default first-byte wait after a tool result (seconds). Override with
+/// `CUICAN_POST_TOOL_STALL_SECS` (clamped to 30–900) so deployments can tune
+/// without rebuilding.
+const DEFAULT_POST_TOOL_STALL_SECS: u64 = 120;
+const MIN_POST_TOOL_STALL_SECS: u64 = 30;
+const MAX_POST_TOOL_STALL_SECS: u64 = 900;
+
+fn post_tool_stall_timeout_from_env() -> Duration {
+    match env::var("CUICAN_POST_TOOL_STALL_SECS") {
+        Ok(raw) => {
+            let secs = raw
+                .trim()
+                .parse::<u64>()
+                .unwrap_or(DEFAULT_POST_TOOL_STALL_SECS);
+            Duration::from_secs(secs.clamp(MIN_POST_TOOL_STALL_SECS, MAX_POST_TOOL_STALL_SECS))
+        }
+        Err(_) => Duration::from_secs(DEFAULT_POST_TOOL_STALL_SECS),
+    }
+}
 const PRIMARY_SESSION_EXTENSION: &str = "jsonl";
 const LEGACY_SESSION_EXTENSION: &str = "json";
 const OFFICIAL_REPO_URL: &str = "https://github.com/ultraworkers/claw-code";
@@ -217,7 +237,7 @@ fn intent_os_journal_path(session_path: &Path) -> PathBuf {
 }
 
 fn intent_os_subcommand_usage() -> String {
-    "Usage:\n  cuican intent-os run --goal <TEXT> [--intent-id ID] [--risk-tier auto|human_required|never_auto] [--model MODEL]\n  cuican intent-os rollback --journal-json '<json>' [--execute]\n\n\
+    "Usage:\n  cuican intent-os run --goal <TEXT> [--intent-id ID] [--risk-tier auto|human_required|never_auto] [--model MODEL] [--dispatch-tasks]\n  cuican intent-os rollback --journal-json '<json>' [--execute]\n\n\
 For LLM turns, add: --intent-os [--intent-os-risk-tier TIER] [--intent-os-intent-id ID] [--intent-os-approve]"
         .to_string()
 }
@@ -225,11 +245,12 @@ For LLM turns, add: --intent-os [--intent-os-risk-tier TIER] [--intent-os-intent
 fn parse_intent_os_run_flags(
     args: &[String],
     default_model: &str,
-) -> Result<(String, Option<String>, IntentRiskTier, String), String> {
+) -> Result<(String, Option<String>, IntentRiskTier, String, bool), String> {
     let mut goal: Option<String> = None;
     let mut intent_id: Option<String> = None;
     let mut risk_tier = IntentRiskTier::Auto;
     let mut model = default_model.to_string();
+    let mut dispatch_tasks = false;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -290,6 +311,10 @@ fn parse_intent_os_run_flags(
                 model = resolve_model_alias_with_config(rest);
                 i += 1;
             }
+            "--dispatch-tasks" => {
+                dispatch_tasks = true;
+                i += 1;
+            }
             other if other.starts_with('-') => {
                 return Err(format!("unknown intent-os run option: {other}"));
             }
@@ -301,7 +326,7 @@ fn parse_intent_os_run_flags(
         }
     }
     let goal = goal.ok_or_else(|| "intent-os run requires --goal <TEXT>".to_string())?;
-    Ok((goal, intent_id, risk_tier, model))
+    Ok((goal, intent_id, risk_tier, model, dispatch_tasks))
 }
 
 fn parse_intent_os_rollback_flags(args: &[String]) -> Result<(ActionJournalEntry, bool), String> {
@@ -360,13 +385,14 @@ fn parse_intent_os_args(
     }
     match parts[0].as_str() {
         "run" => {
-            let (goal, intent_id, risk_tier, model) =
+            let (goal, intent_id, risk_tier, model, dispatch_tasks) =
                 parse_intent_os_run_flags(&parts[1..], default_model)?;
             Ok(CliAction::IntentOsRun {
                 goal,
                 intent_id,
                 risk_tier,
                 model,
+                dispatch_tasks,
                 output_format,
             })
         }
@@ -546,6 +572,7 @@ fn run_intent_os_run_action(
     intent_id: Option<String>,
     risk_tier: IntentRiskTier,
     model: &str,
+    dispatch_tasks: bool,
     output_format: CliOutputFormat,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let id = intent_id.unwrap_or_else(|| stable_intent_id_from_goal(&goal));
@@ -556,13 +583,50 @@ fn run_intent_os_run_action(
     };
     let provider = provider_slug_for_model(model);
     let result = run_intent_os_skeleton(input, provider, model);
+    if dispatch_tasks && !result.policy_decision.allow {
+        return Err(
+            "--dispatch-tasks requires policy allow=true (intent blocked by risk tier)".into(),
+        );
+    }
+    let dispatch = if dispatch_tasks {
+        let registry = TaskRegistry::new();
+        Some(dispatch_routed_plan_to_tasks(
+            &result.routed_plan,
+            &registry,
+        ))
+    } else {
+        None
+    };
     match output_format {
-        CliOutputFormat::Text => println!("{}", render_decision_report(&result)),
-        CliOutputFormat::Json => println!(
-            "{}",
-            serde_json::to_string_pretty(&result)
-                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
-        ),
+        CliOutputFormat::Text => {
+            println!("{}", render_decision_report(&result));
+            if let Some(ref d) = dispatch {
+                println!("dispatch:");
+                println!("- plan_id: {}", d.plan_id);
+                println!("- intent_id: {}", d.intent_id);
+                for tid in &d.task_ids {
+                    println!("- task_id: {tid}");
+                }
+            }
+        }
+        CliOutputFormat::Json => {
+            if let Some(d) = dispatch {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "run": result,
+                        "dispatch": d,
+                    }))
+                    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
+                );
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&result)
+                        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
+                );
+            }
+        }
     }
     if !result.policy_decision.allow {
         std::process::exit(2);
@@ -763,8 +827,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             intent_id,
             risk_tier,
             model,
+            dispatch_tasks,
             output_format,
-        } => run_intent_os_run_action(goal, intent_id, risk_tier, &model, output_format)?,
+        } => run_intent_os_run_action(
+            goal,
+            intent_id,
+            risk_tier,
+            &model,
+            dispatch_tasks,
+            output_format,
+        )?,
         CliAction::IntentOsRollback {
             journal,
             execute,
@@ -1314,6 +1386,7 @@ enum CliAction {
         intent_id: Option<String>,
         risk_tier: IntentRiskTier,
         model: String,
+        dispatch_tasks: bool,
         output_format: CliOutputFormat,
     },
     IntentOsRollback {
@@ -8453,6 +8526,7 @@ struct AnthropicRuntimeClient {
     tool_registry: GlobalToolRegistry,
     progress_reporter: Option<InternalPromptProgressReporter>,
     reasoning_effort: Option<String>,
+    post_tool_stall_timeout: Duration,
 }
 
 impl AnthropicRuntimeClient {
@@ -8508,6 +8582,7 @@ impl AnthropicRuntimeClient {
             tool_registry,
             progress_reporter,
             reasoning_effort: None,
+            post_tool_stall_timeout: post_tool_stall_timeout_from_env(),
         })
     }
 
@@ -8607,7 +8682,8 @@ impl AnthropicRuntimeClient {
 
         loop {
             let next = if apply_stall_timeout && !received_any_event {
-                match tokio::time::timeout(POST_TOOL_STALL_TIMEOUT, stream.next_event()).await {
+                match tokio::time::timeout(self.post_tool_stall_timeout, stream.next_event()).await
+                {
                     Ok(inner) => inner.map_err(|error| {
                         RuntimeError::new(format_user_visible_api_error(&self.session_id, &error))
                     })?,
